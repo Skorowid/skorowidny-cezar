@@ -4,8 +4,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelStudioStatusSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
-import { clearPixelStyleCache } from '../pixel-studio/pixel-studio.ts';
+import { pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelModelFitResultSchema, pixelModelTemplateListSchema, pixelStudioStatusSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
+import { clearPixelModelTemplateCache, clearPixelStyleCache } from '../pixel-studio/pixel-studio.ts';
 import { RunStore } from '../runs/store.ts';
 import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -223,6 +223,74 @@ describe('Pixel Studio API', () => {
     expect(plain.status).toBe(201);
     expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).toMatchObject({ colors: 16 });
     expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).not.toHaveProperty('style');
+  });
+
+  it('model3d: lists templates, fits a preview, checks and starts jobs, serves the turn GIF', async () => {
+    clearPixelModelTemplateCache();
+    clearPixelStyleCache();
+    const none = pixelModelTemplateListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/model3d/templates')).json());
+    expect(none.templates).toEqual([]);
+    expect(none.errors[0]?.error).toMatch(/not configured/);
+    const heroAnchors = { schema: 'pixelforge.anchors/1', heroes: [{ image: 'upload:hero.png', yaw_deg: 45, anchors: { headL: [10, 20], headR: [30, 20], tailL: [90, 40] } }] };
+    const fitBody = { template: 'sedan', anchors: heroAnchors };
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/model3d/fit', json('POST', fitBody))).status).toBe(409);
+    mkdirSync(join(repoRoot, 'assets', 'pixel-uploads'), { recursive: true });
+    writeFileSync(join(repoRoot, 'assets', 'pixel-uploads', 'hero.png'), 'PNGHERO');
+    writeFileSync(join(forge, 'templates.json'), JSON.stringify({ templates: [{ id: 'sedan', kind: 'vehicle', anchors: ['headL', 'headR', 'tailL', 'tailR'], poses: [] }] }));
+    writeFileSync(join(forge, 'fit.json'), JSON.stringify({ fit_error_px: 0.7 }));
+    writeFileSync(join(forge, 'mesh.json'), JSON.stringify({ schema: 'pixelforge.mesh/1', template: 'sedan', kind: 'vehicle', parts: {}, nodes: [{ name: 'body', positions: [0, 0, 0, 1, 0, 0, 0, 1, 0] }] }));
+    writeFileSync(join(forge, 'listing.json'), JSON.stringify({ styles: [], errors: [] }));
+    // python stand-in: worker create records the request; jobcli model3d templates|fit; styles list
+    writeFileSync(join(forge, '.venv', 'bin', 'python'), [
+      '#!/bin/sh',
+      `cd "${forge}"`,
+      'if [ "$5" = create ]; then printf "%s" "$7" > request.json; echo \'{"jobId":"m9","status":"queued"}\'; exit 0; fi',
+      'if [ "$7" = templates ]; then cat templates.json; exit 0; fi',
+      'if [ "$7" = fit ]; then prev=""; for a in "$@"; do [ "$prev" = --out ] && out="$a"; prev="$a"; done; mkdir -p "$out"; cp fit.json mesh.json "$out"/; echo "{}"; exit 0; fi',
+      'cat listing.json',
+    ].join('\n'));
+    chmodSync(join(forge, '.venv', 'bin', 'python'), 0o755);
+    expect((await apiRequest(app, '/api/v1/workspace/pixel-studio', json('PUT', { home: forge }))).status).toBe(200);
+    const listed = pixelModelTemplateListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/model3d/templates')).json());
+    expect(listed.templates.map((t) => t.id)).toEqual(['sedan']);
+    const fitted = await apiRequest(app, '/api/v1/p/repo/pixel-studio/model3d/fit', json('POST', fitBody));
+    expect(fitted.status).toBe(200);
+    expect(pixelModelFitResultSchema.parse(await fitted.json())).toMatchObject({ fit: { fit_error_px: 0.7 }, mesh: { template: 'sedan' } });
+    for (const [body, status] of [
+      [{ ...fitBody, template: 'van' }, 400],
+      [{ ...fitBody, anchors: { ...heroAnchors, heroes: [{ ...heroAnchors.heroes[0], anchors: { headL: [1, 1], headR: [2, 2], roof: [3, 3] } }] } }, 400],
+      [{ ...fitBody, style: 'nope' }, 400],
+      [{ ...fitBody, anchors: { ...heroAnchors, heroes: [{ ...heroAnchors.heroes[0], image: 'upload:missing.png' }] } }, 404],
+      [{ ...fitBody, anchors: { ...heroAnchors, heroes: [{ ...heroAnchors.heroes[0], image: '/etc/passwd' }] } }, 400],
+      [{ template: 'sedan' }, 400],
+    ] as const) {
+      expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/model3d/fit', json('POST', body))).status, JSON.stringify(body)).toBe(status);
+    }
+    const post = (body: unknown) => apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs', json('POST', body));
+    expect((await post({ tool: 'model3d', template: 'van', anchors: heroAnchors })).status).toBe(400);
+    expect((await post({ tool: 'model3d', template: 'sedan', poses: ['walk'], anchors: heroAnchors })).status).toBe(400);
+    expect((await post({ tool: 'model3d', template: 'sedan', backend: 'gpu', anchors: heroAnchors })).status).toBe(400);
+    const started = await post({ tool: 'model3d', template: 'sedan', headings: 32, paintOver: false, anchors: heroAnchors });
+    expect(started.status).toBe(201);
+    expect(await started.json()).toEqual({ jobId: 'm9', status: 'queued' });
+    const request = JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'));
+    expect(request).toMatchObject({ tool: 'model3d', template: 'sedan', headings: 32, paintOver: false, density: 'game', perCanvas: 4, hero: [join(repoRoot, 'assets', 'pixel-uploads', 'hero.png')] });
+    expect(request.anchors).toMatch(/assets\/pixel-uploads\/anchors-.*\.json$/);
+    expect(JSON.parse(readFileSync(request.anchors, 'utf8'))).toMatchObject({ schema: 'pixelforge.anchors/1', template: 'sedan', heroes: [{ image: join(repoRoot, 'assets', 'pixel-uploads', 'hero.png'), yaw_deg: 45 }] });
+    // the Library reads model3d outputs and serves the turn GIF
+    const job = join(repoRoot, 'assets', 'jobs', 'm9');
+    mkdirSync(join(job, 'out'), { recursive: true });
+    writeFileSync(join(job, 'job.json'), JSON.stringify({
+      schema: 'pixelforge.job/1', id: 'm9', tool: 'model3d', backend: 'codex', status: 'done', created: '', updated: '', params: { template: 'sedan' },
+      generation: [], outputs: { frames: ['out/frames/h00.png'], turn: 'out/turn.gif', hero_compare: 'out/hero-compare.png', mesh: 'inputs/mesh.json', fit: 'inputs/fit.json' },
+      qa: { part_drift_max_px: 1, part_drift: [{ part: 'wheel0', max_px: 1, frames_used: 32 }], passed: true }, error: null,
+    }));
+    writeFileSync(join(job, 'out', 'turn.gif'), 'GIF89a');
+    const read = pixelJobSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs/m9')).json());
+    expect(read.outputs).toMatchObject({ turn: 'out/turn.gif', hero_compare: 'out/hero-compare.png', mesh: 'inputs/mesh.json', fit: 'inputs/fit.json' });
+    const gif = await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs/m9/file?path=out%2Fturn.gif');
+    expect(gif.status).toBe(200);
+    expect(gif.headers.get('content-type')).toBe('image/gif');
   });
 
   it('lists the GPU queue', async () => {

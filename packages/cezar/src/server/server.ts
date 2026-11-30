@@ -358,7 +358,11 @@ import { setMeshyProjectInputSchema, type MeshyStatus } from '@open-mercato/ceza
 import {
   PixelStudioRefusal,
   assertKnownStyle as assertKnownPixelStyle,
+  assertModelRequest as assertPixelModelRequest,
+  clearPixelModelTemplateCache,
   clearPixelStyleCache,
+  fitPixelModel,
+  listPixelModelTemplates,
   exportPixelJob,
   listPixelStyles,
   resolveStyleReference as resolvePixelStyleReference,
@@ -385,6 +389,7 @@ import {
 import {
   createPixelJobInputSchema,
   pixelExportInputSchema,
+  pixelModelFitInputSchema,
   pixelStyleIdSchema,
   setPixelStudioHomeInputSchema,
   setPixelStudioProjectInputSchema,
@@ -3496,6 +3501,7 @@ export function createApp(deps: ServerDeps) {
       try {
         await setPixelHome(pixelPaths, c.req.valid('json').home);
         clearPixelStyleCache();
+        clearPixelModelTemplateCache();
       } catch (err) {
         if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
         throw err;
@@ -3559,6 +3565,10 @@ export function createApp(deps: ServerDeps) {
           const style = assertKnownPixelStyle(await listPixelStyles(install, c.get('project').root), input.style);
           // Schema defaults the browser did not send must not override the style's own values.
           input = styleExplicitPixelInput(input, await c.req.json(), style);
+        }
+        if (input.tool === 'model3d') {
+          // An old PixelForge has no model3d: refuse unknown templates, anchors and poses before it runs.
+          assertPixelModelRequest(await listPixelModelTemplates(install, c.get('project').root), input);
         }
         const started = await startPixelJob(install, c.get('project').root, input);
         return c.json(started, 201);
@@ -3645,6 +3655,27 @@ export function createApp(deps: ServerDeps) {
         }
       },
     )
+    // model3d (D-206): template list (read-only, never fails) and the fit preview for the 3D view.
+    .get('/pixel-studio/model3d/templates', async (c) => {
+      const home = await readPixelHome(pixelPaths);
+      const install = home ? pixelInstallFor(home) : null;
+      const problem = install ? pixelInstallProblem(install) : 'PixelForge is not configured (Settings → Pixel Studio)';
+      return c.json(await listPixelModelTemplates(problem ? null : install, c.get('project').root, problem ?? undefined));
+    })
+    .post('/pixel-studio/model3d/fit', jsonZodValidator(pixelModelFitInputSchema, { message: 'invalid model3d fit request' }), async (c) => {
+      if (!capabilities().localHandoff) return c.json({ error: 'Run Pixel Studio on the machine hosting cezar.' }, 409);
+      try {
+        const install = await pixelInstall();
+        const input = c.req.valid('json');
+        const root = c.get('project').root;
+        assertPixelModelRequest(await listPixelModelTemplates(install, root), input);
+        if (input.style) assertKnownPixelStyle(await listPixelStyles(install, root), input.style);
+        return c.json(await fitPixelModel(install, root, input));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
     .get('/pixel-studio/gpu-queue', async (c) => c.json(await readPixelGpuQueue(c.get('project').root)))
     .post('/pixel-studio/gpu-queue/sync', async (c) => {
       if (!capabilities().localHandoff) return c.json({ error: 'Sync the GPU queue on the machine hosting cezar.' }, 409);

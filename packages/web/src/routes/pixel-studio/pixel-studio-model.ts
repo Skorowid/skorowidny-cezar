@@ -94,6 +94,7 @@ export const TOOL_LABEL: Record<PixelJob['tool'], string> = {
   resize: 'Resize sprite',
   vfx: 'Visual effect',
   tileset47: 'Wang 47 tileset',
+  model3d: 'Model 3D -> klatki',
 }
 
 export const DIRECTIONS8 = ['south', 'south-west', 'west', 'north-west', 'north', 'north-east', 'east', 'south-east'] as const

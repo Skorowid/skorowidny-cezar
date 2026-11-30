@@ -86,6 +86,7 @@ import {
   getMeshyStatus,
   getPixelGpuQueue,
   getPixelJobs,
+  getPixelModelTemplates,
   getPixelStudioStatus,
   getPixelStyles,
   getSelfUpdate,
@@ -183,6 +184,7 @@ export const queryKeys = {
     jobs: () => [queryScope(), 'pixel-studio', 'jobs'] as const,
     gpuQueue: () => [queryScope(), 'pixel-studio', 'gpu-queue'] as const,
     styles: () => [queryScope(), 'pixel-studio', 'styles'] as const,
+    modelTemplates: () => [queryScope(), 'pixel-studio', 'model3d', 'templates'] as const,
   },
   secrets: {
     allFor: (projectId: string) => ['secrets', projectId] as const,
@@ -2768,6 +2770,11 @@ export function usePixelJobs() {
 /** PixelForge style profiles (`jobcli styles list` on the server). */
 export function usePixelStyles() {
   return useQuery({ queryKey: queryKeys.pixelStudio.styles(), queryFn: ({ signal }) => getPixelStyles({ signal }), retry: false, staleTime: 60_000 })
+}
+
+/** model3d templates for the "Model 3D -> klatki" form (`jobcli model3d templates` on the server). */
+export function usePixelModelTemplates() {
+  return useQuery({ queryKey: queryKeys.pixelStudio.modelTemplates(), queryFn: ({ signal }) => getPixelModelTemplates({ signal }), retry: false, staleTime: 60_000 })
 }
 
 export function usePixelGpuQueue() {

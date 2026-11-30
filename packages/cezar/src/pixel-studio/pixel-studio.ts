@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, openSync, closeSync, statSync, accessSync, constants } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -10,13 +10,18 @@ import type {
   PixelGpuQueue,
   PixelJob,
   PixelJobList,
+  PixelModelAnchors,
+  PixelModelFitInput,
+  PixelModelFitResult,
+  PixelModelTemplate,
+  PixelModelTemplateList,
   PixelStudioProject,
   PixelStudioProjectStatus,
   PixelStudioStatus,
   PixelStyle,
   PixelStyleList,
 } from '@open-mercato/cezar-contract';
-import { pixelJobStatusSchema, pixelJobToolSchema, pixelStyleSchema } from '@open-mercato/cezar-contract';
+import { pixelJobStatusSchema, pixelJobToolSchema, pixelMeshSchema, pixelModelTemplateSchema, pixelStyleSchema } from '@open-mercato/cezar-contract';
 import { privateMcpPath } from '../core/private-mcp.ts';
 import { parseMcpFile, readTextOrNull, setPrivateMcpServer, type McpWriteOps } from '../core/private-mcp-write.ts';
 
@@ -248,7 +253,7 @@ function toPixelJob(raw: z.infer<typeof rawJobSchema>): PixelJob {
   const o = raw.outputs;
   const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
   const outputs: PixelJob['outputs'] = {};
-  for (const key of ['sheet', 'json', 'aseprite', 'palette', 'preview'] as const) {
+  for (const key of ['sheet', 'json', 'aseprite', 'palette', 'preview', 'turn', 'hero_compare', 'mesh', 'fit'] as const) {
     const v = str(o[key]);
     if (v) outputs[key] = v;
   }
@@ -302,6 +307,7 @@ export function jobDirFor(projectRoot: string, jobId: string): string {
 
 const FILE_TYPES: Record<string, string> = {
   '.png': 'image/png',
+  '.gif': 'image/gif',
   '.json': 'application/json',
   '.hex': 'text/plain; charset=utf-8',
   '.aseprite': 'application/octet-stream',
@@ -337,7 +343,7 @@ const WORKER = [
   'mode, root, arg = sys.argv[2], Path(sys.argv[3]), json.loads(sys.argv[4])',
   'if mode == "create":',
   '    t = arg["tool"]',
-  '    keys = {"tileSize": "tile", "blockHeight": "block-height", "edgeOutline": "edge-outline", "sheetJson": "sheet-json"}',
+  '    keys = {"tileSize": "tile", "blockHeight": "block-height", "edgeOutline": "edge-outline", "sheetJson": "sheet-json", "perCanvas": "per-canvas", "paintOver": "paint-over", "keyColor": "key-color"}',
   '    argv = ["--root", str(root), "create", t]',
   '    if t == "ui":',
   '        from pixelforge.prompts import resolve_style',
@@ -351,6 +357,13 @@ const WORKER = [
   '            for v in value: argv.append("--style=" + v)',
   '            continue',
   '        if key == "items": value = ";".join(value)',
+  '        if isinstance(value, bool):',
+  '            argv.append("--" + ("" if value else "no-") + keys.get(key, key))',
+  '            continue',
+  '        if key == "hero":',
+  '            for v in value: argv.append("--hero=" + v)',
+  '            continue',
+  '        if key == "poses": value = ",".join(value)',
   '        argv.append("--" + keys.get(key, key) + "=" + str(value))',
   '    d, j = jobcli.create(jobcli.build_parser().parse_args(argv))',
 
@@ -397,6 +410,40 @@ export function uploadPath(projectRoot: string, name: string): string {
   return path;
 }
 
+/** An upload name as an absolute path inside the upload directory (symlinks resolved). */
+async function safeUploadPath(projectRoot: string, name: string): Promise<string> {
+  const path = await realpath(uploadPath(projectRoot, name));
+  const dir = await realpath(uploadsDir(projectRoot));
+  if (!path.startsWith(dir + sep)) throw new PixelStudioRefusal('upload outside the upload directory', 400);
+  return path;
+}
+
+/** `upload:<name>` or `<jobId>/<job-relative path>` as an absolute, guarded path. */
+async function fileRefPath(projectRoot: string, ref: string): Promise<string> {
+  if (ref.startsWith('upload:')) return safeUploadPath(projectRoot, ref.slice('upload:'.length));
+  const [jobId, ...rest] = ref.split('/');
+  return (await resolveJobFile(projectRoot, jobId ?? '', rest.join('/'))).path;
+}
+
+/**
+ * model3d anchors (`pixelforge.anchors/1`): hero images resolved to absolute paths and written as a JSON
+ * file in `dir`; returns that file and the hero paths in order (passed as `--anchors` and `--hero`).
+ */
+export async function writeModelAnchors(projectRoot: string, anchors: PixelModelAnchors, template: string, dir: string): Promise<{ path: string; heroes: string[] }> {
+  const heroes: string[] = [];
+  for (const hero of anchors.heroes) {
+    const path = await fileRefPath(projectRoot, hero.image);
+    if (!/\.(png|jpe?g|webp)$/i.test(path)) throw new PixelStudioRefusal('a hero must be a PNG, JPEG or WebP image', 400);
+    heroes.push(path);
+  }
+  const file = { schema: 'pixelforge.anchors/1', template, heroes: anchors.heroes.map((hero, i) => ({ ...hero, image: heroes[i] })) };
+  await mkdir(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
+  const path = join(dir, `anchors-${stamp}-${Math.random().toString(36).slice(2, 8)}.json`);
+  await writeFile(path, `${JSON.stringify(file, null, 2)}\n`, { flag: 'wx' });
+  return { path, heroes };
+}
+
 export interface StartedJob {
   jobId: string;
   status: PixelJob['status'];
@@ -410,17 +457,14 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
   const root = jobsDir(projectRoot);
   await mkdir(root, { recursive: true });
   const arg: Record<string, unknown> = { ...input, queue: join(projectRoot, 'gpu-queue') };
-  const safeUpload = async (name: string) => {
-    const path = await realpath(uploadPath(projectRoot, name));
-    const dir = await realpath(uploadsDir(projectRoot));
-    if (!path.startsWith(dir + sep)) throw new PixelStudioRefusal('upload outside the upload directory', 400);
-    return path;
-  };
-  const jobFile = async (ref: string) => {
-    if (ref.startsWith('upload:')) return safeUpload(ref.slice('upload:'.length));
-    const [jobId, ...rest] = ref.split('/');
-    return (await resolveJobFile(projectRoot, jobId ?? '', rest.join('/'))).path;
-  };
+  const safeUpload = (name: string) => safeUploadPath(projectRoot, name);
+  const jobFile = (ref: string) => fileRefPath(projectRoot, ref);
+  if (input.tool === 'model3d') {
+    // The anchors file keeps the cockpit's request next to the uploads; PixelForge copies it into inputs/.
+    const written = await writeModelAnchors(projectRoot, input.anchors as PixelModelAnchors, String(input.template), uploadsDir(projectRoot));
+    arg.anchors = written.path;
+    arg.hero = written.heroes;
+  }
   for (const key of ['reference', 'source', 'start', 'end', 'sheet', 'sheetJson'] as const) {
     if (typeof arg[key] === 'string') arg[key] = await jobFile(arg[key] as string);
   }
@@ -436,7 +480,8 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     });
     const first = await new Promise<string>((resolveLine, reject) => {
       let buf = '';
-      const timer = setTimeout(() => reject(new PixelStudioRefusal('PixelForge did not create the job in time', 409)), 30_000);
+      // model3d fits and renders every frame before the job exists (no image_gen yet).
+      const timer = setTimeout(() => reject(new PixelStudioRefusal('PixelForge did not create the job in time', 409)), input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000);
       child.stdout?.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
         const nl = buf.indexOf('\n');
@@ -456,6 +501,9 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     closeSync(logFd);
   }
 }
+
+/** How long a model3d `create` may take (fit + style-rig render of all headings) before the job id is printed. */
+export const MODEL3D_CREATE_MS = 300_000;
 
 /** Re-run post-processing (done/generated jobs) or collect a GPU job; waits for completion. */
 export async function runWorker(install: PixelForgeInstall, projectRoot: string, mode: 'process' | 'collect', jobId: string): Promise<PixelJob> {
@@ -625,6 +673,127 @@ export function styleExplicitInput<T extends { tool: string }>(input: T, raw: un
   const styled = new Set([...Object.keys(style.defaults), ...Object.keys(style.tools[key]?.defaults ?? {})]);
   const names = (k: string) => [k, k.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`), k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`), ...(k === 'tileSize' ? ['tile'] : [])];
   return Object.fromEntries(Object.entries(input).filter(([k]) => k === 'tool' || sent.has(k) || !names(k).some((n) => styled.has(n)))) as T;
+}
+
+// ---- model3d (D-206): templates and the fit preview -------------------------------------------
+
+const JOBCLI = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge.jobcli"; runpy.run_module("pixelforge.jobcli", run_name="__main__")';
+const TEMPLATE_CACHE_MS = 15_000;
+const templateCache = new Map<string, { at: number; listing: Promise<PixelModelTemplateList> }>();
+
+/** Forget cached template listings (tests; a new PixelForge home). */
+export function clearPixelModelTemplateCache(): void {
+  templateCache.clear();
+}
+
+/**
+ * Parse `model3d templates` output: `{templates: [...]}` or a bare list; `anchor_names` is read as
+ * `anchors`, `poses` as a list or `{name: frames}`; entries without an id or anchors become errors.
+ */
+export function parsePixelModelTemplates(raw: unknown): PixelModelTemplateList {
+  const out: PixelModelTemplateList = { templates: [], errors: [] };
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' && Array.isArray((raw as { templates?: unknown }).templates) ? (raw as { templates: unknown[] }).templates : null;
+  if (!list) {
+    out.errors.push({ error: 'PixelForge model3d templates answered an unexpected shape' });
+    return out;
+  }
+  for (const entry of list) {
+    const e = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+    const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined);
+    const poseFrames = e.poses && typeof e.poses === 'object' && !Array.isArray(e.poses)
+      ? Object.fromEntries(Object.entries(e.poses as Record<string, unknown>).filter((kv): kv is [string, number] => typeof kv[1] === 'number'))
+      : undefined;
+    const parsed = pixelModelTemplateSchema.safeParse({
+      id: e.id,
+      kind: typeof e.kind === 'string' ? e.kind : 'unknown',
+      ...(typeof e.name === 'string' ? { name: e.name } : {}),
+      anchors: strings(e.anchors) ?? strings(e.anchor_names),
+      // PixelForge lists poses as {name: frames}; a plain list is read too
+      poses: strings(e.poses) ?? (poseFrames ? Object.keys(poseFrames) : []),
+      ...(poseFrames ? { poseFrames } : {}),
+    });
+    if (parsed.success) out.templates.push(parsed.data);
+    else out.errors.push({ ...(typeof e.id === 'string' ? { id: e.id } : {}), error: 'template entry is not valid' });
+  }
+  return out;
+}
+
+/** `jobcli --json model3d templates`, cached briefly; never throws (errors explain an empty list). */
+export function listPixelModelTemplates(install: PixelForgeInstall | null, projectRoot: string, problem?: string): Promise<PixelModelTemplateList> {
+  if (!install) return Promise.resolve({ templates: [], errors: [{ error: problem ?? 'PixelForge is not configured' }] });
+  const key = `${install.python}\0${install.pkg}`;
+  const hit = templateCache.get(key);
+  if (hit && Date.now() - hit.at < TEMPLATE_CACHE_MS) return hit.listing;
+  const listing = (async (): Promise<PixelModelTemplateList> => {
+    try {
+      const result = await execFileP(install.python, ['-I', '-c', JOBCLI, install.pkg, '--json', 'model3d', 'templates'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
+      return parsePixelModelTemplates(JSON.parse(result.stdout));
+    } catch (err) {
+      const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
+      templateCache.delete(key);
+      return { templates: [], errors: [{ error: `PixelForge model3d templates failed: ${stderr || (err as Error).message}` }] };
+    }
+  })();
+  templateCache.set(key, { at: Date.now(), listing });
+  return listing;
+}
+
+/**
+ * A model3d request against the template listing: known template, anchor names of that template, poses
+ * it has. Refuses (400) with what is available, so an old PixelForge never sees an unknown template.
+ */
+export function assertModelRequest(listing: PixelModelTemplateList, input: { template: string; anchors: PixelModelAnchors; poses?: readonly string[] }): PixelModelTemplate {
+  const template = listing.templates.find((t) => t.id === input.template);
+  if (!template) {
+    const why = listing.templates.length === 0 && listing.errors[0] ? ` (${listing.errors[0].error})` : '';
+    throw new PixelStudioRefusal(`unknown model3d template ${input.template} (available: ${listing.templates.map((t) => t.id).join(', ') || 'none'})${why}`, 400);
+  }
+  for (const hero of input.anchors.heroes) {
+    const unknown = Object.keys(hero.anchors).filter((name) => !template.anchors.includes(name));
+    if (unknown.length) throw new PixelStudioRefusal(`anchors not in template ${template.id}: ${unknown.join(', ')}`, 400);
+  }
+  const poses = (input.poses ?? []).filter((p) => !template.poses.includes(p));
+  if (poses.length) throw new PixelStudioRefusal(`template ${template.id} has no poses ${poses.join(', ')}`, 400);
+  return template;
+}
+
+const FIT_FILE_MAX = 32 * 1024 * 1024;
+
+/**
+ * Fit the template to the heroes without a job (`jobcli --json model3d fit … --out <tmp>`) and return
+ * `fit.json` + `mesh.json` for the browser's 3D preview. The temporary directory is always removed.
+ */
+export async function fitPixelModel(install: PixelForgeInstall, projectRoot: string, input: PixelModelFitInput): Promise<PixelModelFitResult> {
+  const dir = await mkdtemp(join(tmpdir(), 'cez-pixel-fit-'));
+  try {
+    const { path, heroes } = await writeModelAnchors(projectRoot, input.anchors, input.template, dir);
+    const out = join(dir, 'out');
+    const args = ['--json', 'model3d', 'fit', '--template', input.template, '--anchors', path, ...heroes.flatMap((h) => ['--hero', h]), ...(input.style ? ['--style', input.style] : []), '--out', out];
+    try {
+      const result = await execFileP(install.python, ['-I', '-c', JOBCLI, install.pkg, ...args], { cwd: projectRoot, timeout: 120_000, maxBuffer: 4 << 20 });
+      if (result.stdout.trim()) JSON.parse(result.stdout);
+    } catch (err) {
+      const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
+      throw new PixelStudioRefusal(`PixelForge model3d fit failed: ${stderr || (err as Error).message}`, 409);
+    }
+    const read = async (name: string) => {
+      const file = join(out, name);
+      try {
+        if ((await stat(file)).size > FIT_FILE_MAX) throw new PixelStudioRefusal(`${name} is too large`, 409);
+        return JSON.parse(await readFile(file, 'utf8')) as unknown;
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) throw err;
+        throw new PixelStudioRefusal(`PixelForge model3d fit wrote no valid ${name}`, 409);
+      }
+    };
+    const fit = z.record(z.string(), z.unknown()).safeParse(await read('fit.json'));
+    const mesh = pixelMeshSchema.safeParse(await read('mesh.json'));
+    if (!fit.success) throw new PixelStudioRefusal('fit.json is not an object', 409);
+    if (!mesh.success) throw new PixelStudioRefusal('mesh.json is not pixelforge.mesh/1', 409);
+    return { fit: fit.data, mesh: mesh.data };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 // ---- GPU queue ----------------------------------------------------------------------------------

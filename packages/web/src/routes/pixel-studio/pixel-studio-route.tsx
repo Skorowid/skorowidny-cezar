@@ -32,6 +32,7 @@ import {
   type Sheet,
   type StyleFormDefaults,
 } from './pixel-studio-model'
+import { Model3dForm, Model3dJobPanel } from './pixel-studio-model3d-form'
 
 /**
  * `/pixel-studio` (fork; docs/skorowidny-cezar/pixel-studio.md) — the project's PixelForge library:
@@ -184,6 +185,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
       {job.status === 'done' && sheet.data && job.outputs.sheet && (job.tool === 'character8' || job.tool === 'animate') && (
         <SpritePlayer sheet={sheet.data} src={pixelJobFileUrl(job.id, job.outputs.sheet)} />
       )}
+      {job.tool === 'model3d' && <Model3dJobPanel job={job} />}
       {job.status === 'done' && job.tool !== 'character8' && job.tool !== 'animate' && sheetPath && (
         <div className="overflow-auto rounded-sm" style={{ background: CHECKER }}>
           <img src={pixelJobFileUrl(job.id, sheetPath)} alt={`${TOOL_LABEL[job.tool]} preview`} style={{ imageRendering: 'pixelated' }} />
@@ -576,6 +578,9 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
     (tool === 'edit' && !sourceUpload && sources.length === 0) ||
     (tool === 'ui' && parseItems(items).length === 0)
 
+  if (tool === 'model3d') {
+    return <Model3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
+  }
   if (!['character8', 'animate', 'tileset', 'image', 'ui', 'edit'].includes(tool)) {
     return <NewToolForm tool={tool} jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
   }
@@ -592,7 +597,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
             <option value="image">Scene, map or object</option>
             <option value="ui">UI elements</option>
             <option value="edit">Edit / inpaint an image</option>
-            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47'] as const).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}
+            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d'] as const).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}
           </select>
         </label>
         <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />

@@ -8,6 +8,9 @@ import type {
   PixelGpuSyncResult,
   PixelJob,
   PixelJobList,
+  PixelModelFitInput,
+  PixelModelFitResult,
+  PixelModelTemplateList,
   PixelStudioStatus,
   PixelStyleList,
   PixelUploadResult,
@@ -3273,6 +3276,19 @@ export async function syncPixelGpuQueue(): Promise<PixelGpuSyncResult> {
   return unwrap(
     await cez.api.v1.p[':projectId']['pixel-studio']['gpu-queue'].sync.$post({ param: { projectId: queryScope() } }),
     '/pixel-studio/gpu-queue/sync',
+  )
+}
+
+/** model3d templates (`jobcli model3d templates`): ids, kinds, anchor names, poses; empty + errors when unavailable. */
+export async function getPixelModelTemplates(opts?: ReadOptions): Promise<PixelModelTemplateList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].model3d.templates.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/model3d/templates')
+}
+
+/** Fit a model3d template to the heroes (no job): `fit.json` + `mesh.json` for the 3D preview. */
+export async function fitPixelModel(input: PixelModelFitInput): Promise<PixelModelFitResult> {
+  return unwrap(
+    await cez.api.v1.p[':projectId']['pixel-studio'].model3d.fit.$post({ param: { projectId: queryScope() }, json: input }),
+    '/pixel-studio/model3d/fit',
   )
 }
 

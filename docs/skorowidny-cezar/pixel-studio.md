@@ -1,6 +1,6 @@
 # Pixel Studio — PixelForge pixel-art tools in cezar
 
-Author: Skorowid · Version 0.3 · 2026-11-30 · Status: style profiles implemented on branch `feat/pixel-studio-styles`, not deployed (0.2: all tools)
+Author: Skorowid · Version 0.4 · 2026-11-30 · Status: model3d ("Model 3D -> klatki") implemented on branch `feat/pixel-studio-model3d` (on top of `feat/pixel-studio-styles`), not deployed (0.3: style profiles, 0.2: all tools)
 
 Requirements: repo `Skorowid/PixelArt_Skorowid_Games` — `docs/BRD.md` BR-04, `docs/frd/FRD-010-cezar-pixel-studio.md`, decisions D-003, D-008, D-020, D-021, T-003, T-006.
 
@@ -28,13 +28,15 @@ The shared, unchanged-behaviour writer for `mcp.local.json` (Meshy and Pixel Stu
 | `PUT /api/v1/workspace/pixel-studio` `{home}` | absolute path; refused unless `tools/pixelforge/mcp_launcher.py` and `.venv/bin/python` exist |
 | `PUT /api/v1/workspace/pixel-studio/projects/:projectId` `{connected}` | writes/removes the `pixelforge` entry; refuses foreign entries and broken files |
 | `GET /api/v1/p/:projectId/pixel-studio/jobs[/:jobId]` | `assets/jobs/*/job.json` (schema `pixelforge.job/1`) |
-| `GET /api/v1/p/:projectId/pixel-studio/jobs/:jobId/file?path=` | PNG/JSON/HEX/.aseprite inside the job dir only (realpath check), `nosniff`, sandbox CSP |
+| `GET /api/v1/p/:projectId/pixel-studio/jobs/:jobId/file?path=` | PNG/GIF/JSON/HEX/.aseprite inside the job dir only (realpath check), `nosniff`, sandbox CSP |
 | `POST /api/v1/p/:projectId/pixel-studio/jobs` | starts a job (Python worker; answers as soon as the job exists, generation continues in the background, log `assets/jobs/worker.log`) |
 | `POST …/jobs/:jobId/export` `{format}` | export a completed job; returns `{paths}` relative to the job directory |
 | `POST …/jobs/:jobId/process`, `…/collect` | re-run post-processing; collect a GPU job from `gpu-queue/` |
 | `POST /api/v1/p/:projectId/pixel-studio/uploads` | multipart `file` (PNG/JPEG/WebP image or JSON metadata ≤ 10 MB) → `{name}` in `assets/pixel-uploads/`; sketches, concepts, style references, masks, images to edit are referenced by that name |
 | `GET /api/v1/p/:projectId/pixel-studio/styles` | PixelForge style profiles `{styles, errors}` from `jobcli --json styles list` (cached 15 s); never fails — no install, an old PixelForge or bad output give an empty list with the reason in `errors`; file paths are stripped |
 | `GET …/styles/:styleId/references/:name` | a style reference PNG, only when `(styleId, name)` is in the current listing and its realpath is inside `<pkg>/styles/` (else 404/400), `nosniff`, sandbox CSP |
+| `GET …/model3d/templates` | `{templates[{id, kind, name?, anchors[], poses[]}], errors}` from `jobcli --json model3d templates` (cached 15 s); never fails, like styles |
+| `POST …/model3d/fit` `{template, style?, anchors}` | fit preview without a job: `jobcli --json model3d fit … --out <tmp>` → `{fit, mesh}` (`fit.json`, `mesh.json` `pixelforge.mesh/1`); temp dir removed; local machine only (409 hosted) |
 | `GET …/gpu-queue`, `POST …/gpu-queue/sync` | sync = `git pull --rebase --autostash`, `git add gpu-queue`, commit, push — only that folder |
 
 Writes and process starts need the local-machine capability (hosted cockpit: 409), like Meshy. The styles listing and
@@ -72,6 +74,55 @@ style is hard-coded in cezar.
 - **Library.** Job cards and the viewer show `params.style.id`; after processing the viewer shows `qa.style.ok` or
   the failed style checks.
 
+## Model 3D -> klatki (`model3d`, D-205, D-206, D-207)
+
+Owner decision D-206: the model-3D-to-frames technology (method C + T5) and all its generation functions are in the
+Pixel Studio panel. The PixelForge side is the contract `PixelArt_Skorowid_Games/tools/pixelforge/docs/model3d.md`
+(job tool `model3d`, anchors `pixelforge.anchors/1`, mesh `pixelforge.mesh/1`, QA gate); cezar follows it verbatim.
+
+- **Generate → Tool "Model 3D -> klatki"** (`packages/web/src/routes/pixel-studio/pixel-studio-model3d-form.tsx`):
+  Style (camera az/el shown from `styles[i].camera`), Template (from the templates route, label `name (kind)`), heroes
+  (1–8 tabs; each from the library — any finished frame/sheet — or uploaded; heading yaw °, optional elevation and px
+  per metre), the hero image with the template's anchor list: the highlighted anchor is placed by clicking the image
+  (natural-pixel coordinates, then the next unset anchor is selected; `×` clears one; markers drawn over the image),
+  Headings (Auto = 8 for characters, 32 otherwise — PixelForge decides when not sent; 8/16/32), Density (`game`
+  38.576 px/m, `fine` x2), Paint-over (Codex, default on) and Frames per canvas (1, 2, 4, 6, 8 — the
+  `make --per-canvas` choices; default 4), Animations (character templates: the template's poses with frame counts). The form lists what is missing (no image, fewer than 3 anchors).
+- **Fit 3D preview** calls the fit route and shows a live three.js view of `mesh.json`
+  (`pixel-studio-model3d-viewer.tsx`, three `0.187.0` pinned exactly — the version of PixelForge's renderer3d —,
+  loaded on demand): orthographic style camera (az/el; drag to orbit, "Style camera" resets), heading slider in
+  steps of 360/headings (0 = east, 90 = toward the viewer, as PixelForge's yaw), pose + frame for characters,
+  anchor points, flat material colours (paint, tyre, rim, glass, lamp, skin). **Preview 4 headings** renders the
+  hero heading and +90/+180/+270 at the style camera client-side (no job, no generation). Without WebGL the panel
+  says so; the job always renders headless in PixelForge.
+- **Start job** sends `{tool: 'model3d', template, style?, headings?, poses?, density, paintOver, perCanvas,
+  anchors}`. The server checks the template, the anchor names and poses against the templates listing (400 with the
+  available ones — an old PixelForge without model3d is refused before it runs) and the style like other tools,
+  resolves every hero (`upload:<name>` or `<jobId>/<path>`, realpath-guarded, PNG/JPEG/WebP), writes the anchors file
+  with absolute image paths to `assets/pixel-uploads/anchors-<stamp>.json` and starts the usual worker:
+  `create model3d --template= --style= --headings= --poses=idle,walk --density= --paint-over|--no-paint-over
+  --per-canvas= --key-color= --anchors=<file> --backend=codex --hero=<path>…` (booleans become `--x`/`--no-x`, `hero`
+  repeats in anchors order). The worker waits up to 300 s for the job id (create fits and renders every frame).
+  model3d runs on this machine only (`backend: codex`); the GPU queue is unchanged.
+- **Library** (`Model3dJobPanel`): `outputs.turn` (turn GIF; GIF is now a served job file type), `outputs.hero_compare`
+  (hero | render | final), QA badges — `passed`, `part_drift_max_px` vs `drift_limit_px` (default 2),
+  `size_drift_max` vs `size_limit` (0.05), `lamp_flipped`, `fringe_px`, `binary_alpha`, `scaling_ok`, paint-over
+  accepted/rejected — the part drift table (`qa.part_drift`
+  rows, worst first, rows over the limit in red) and the per-frame paint-over table. `job.outputs` also carries
+  `mesh` and `fit` (job-relative).
+- **Contract** (`packages/contract/src/pixel-studio.ts`): `model3d` in `pixelJobToolSchema`; the `model3d` branch of
+  `createPixelJobInputSchema`; `pixelModelAnchorsSchema` (`schema: 'pixelforge.anchors/1'`, optional `template`
+  equal to the job's, 1–8 heroes, `image` = upload or job file ref, `yaw_deg` -360..360, `el` 0..90, `ppm` > 0 or
+  null, `fit_elevation`, ≥ 3 named anchors `[x, y]`); `pixelModelTemplateListSchema`, `pixelModelFitInputSchema`,
+  `pixelMeshSchema` (passthrough), `pixelModelFitResultSchema`; `outputs.turn|hero_compare|mesh|fit`; style
+  `camera.az|el`.
+- **Shapes where the PixelForge contract doc is silent**, checked against the PixelForge implementation
+  (PixelArt_Skorowid_Games `d16c61eb5`): templates output `{templates: [{id, kind, anchors, poses: {name: frames},
+  source}], densities, headings}` (a plain `poses` list, a bare list and `anchor_names` are read too); `fit --out <dir>`
+  writes `<dir>/fit.json` (`error_px {rms, max}`) and `<dir>/mesh.json` (`hero_pose: [pose, frame]`, vehicles have a
+  `rest` pose); `qa.paintover` is `{frames: {<frame>: row}, rejected, painted, accepted}` (a list of rows is read too);
+  `qa.part_drift[].max_px` may be null (shown as —); the size limit is `qa.size_limit` (default 0.05).
+
 ## Decision T-006 (technical)
 
 Jobs started by agents in a run worktree also land in the project's main library: the MCP entry sets
@@ -103,6 +154,12 @@ the Codex generator.
 - `packages/cezar/src/pixel-studio/pixel-studio-contract.test.ts` — the job contract incl. `style` and style palettes.
 - Style tests: listing parse/cache/failure, reference guard (unlisted names, paths outside `styles/`, symlinks), style
   checks on `POST …/jobs`, and with `PIXELFORGE_TEST_PKG` a real `styles list` + `create --style=<id>` (`params.style.id`).
+- model3d: `packages/cezar/src/pixel-studio/pixel-studio-model3d.test.ts` (contract, template parsing/cache/failure,
+  request checks, anchors file, fit with a stand-in jobcli, and the worker's flag mapping run by real Python against a
+  stand-in `pixelforge` package; with `PIXELFORGE_TEST_PKG` pointing at a checkout with `pixelforge/model3d`, the real
+  template list and a real fit of the sedan example heroes from uploads); `pixel-studio-api.test.ts` (templates, fit, job checks, anchors file, GIF);
+  `packages/web/src/routes/pixel-studio/pixel-studio-model3d.test.ts` (click → pixel, payload, camera, mesh buffers,
+  poses, QA parsing) and `pixel-studio-model3d-form.test.tsx` (form flow, poses, fit, heroes, Library panel).
 - Nav/settings expectation lists updated (`nav-items.test.ts`, `app-shell.test.tsx`, `settings.test.tsx`).
 
 ## All PixelForge tools (D-021)
