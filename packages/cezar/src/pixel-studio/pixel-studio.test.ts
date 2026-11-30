@@ -1,11 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   PixelStudioRefusal,
+  assertKnownStyle,
+  clearPixelStyleCache,
   installFor,
+  listPixelStyles,
+  parsePixelStyleList,
+  resolveStyleReference,
+  styleExplicitInput,
   exportPixelJob,
   isOurPixelEntry,
   jobsDir,
@@ -202,6 +208,88 @@ describe('GPU queue', () => {
   });
 });
 
+describe('style profiles', () => {
+  const style = (id: string, refPath: string) => ({
+    id, name: `Style ${id}`, project: 'p', palette: 'p-v0', key_color: '#00FF00', camera: { name: 'cam', az: 0, el: 55, sentence: 's' },
+    defaults: { colors: 51 }, references: [{ name: 'look', role: 'look', path: refPath, sha256: 'x', description: 'a look' }],
+    tools: { character8: { role: 'character', defaults: { palette: 'p-v0', view: 'low top-down' }, references: ['look'] } },
+  });
+  /** A python stand-in that prints `stdout` (and records its argv) instead of running PixelForge. */
+  const stubPython = (dir: string, stdout: string, code = 0) => {
+    const python = join(dir, '.venv', 'bin', 'python');
+    writeFileSync(join(dir, 'listing.json'), stdout);
+    writeFileSync(python, `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(dir, 'argv.txt')}"\ncat "${join(dir, 'listing.json')}"\nexit ${code}\n`);
+    chmodSync(python, 0o755);
+  };
+  beforeEach(() => clearPixelStyleCache());
+
+  it('parses a listing: invalid entries become errors, paths stay server-side', () => {
+    const listing = parsePixelStyleList({ styles: [style('good-one', '/abs/look.png'), { id: 'Bad Id' }], errors: [{ id: 'broken', error: 'bad json' }] });
+    expect(listing.styles.map((s) => s.id)).toEqual(['good-one']);
+    expect(JSON.stringify(listing.styles)).not.toContain('/abs/look.png');
+    expect(listing.referencePaths.get('good-one/look')).toBe('/abs/look.png');
+    expect(listing.errors).toEqual([{ id: 'broken', error: 'bad json' }, { id: 'Bad Id', error: 'style entry is not valid' }]);
+    expect(parsePixelStyleList('nope').errors[0]?.error).toMatch(/unexpected shape/);
+  });
+
+  it('runs styles list through the install, caches it and never throws', async () => {
+    stubPython(forge, JSON.stringify({ project: null, styles: [style('city-v0', join(forge, 'tools', 'pixelforge', 'styles', 'look.png'))], errors: [] }));
+    const install = installFor(forge);
+    const listing = await listPixelStyles(install, repo);
+    expect(listing.styles.map((s) => s.id)).toEqual(['city-v0']);
+    expect(readFileSync(join(forge, 'argv.txt'), 'utf8').split('\n').slice(-4, -1)).toEqual(['--json', 'styles', 'list']);
+    expect(await listPixelStyles(install, repo)).toBe(listing);
+    expect(assertKnownStyle(listing, 'city-v0').name).toBe('Style city-v0');
+    expect(() => assertKnownStyle(listing, 'other')).toThrow(/unknown PixelForge style other \(available: city-v0\)/);
+    clearPixelStyleCache();
+    stubPython(forge, 'usage: jobcli', 2);
+    const failed = await listPixelStyles(install, repo);
+    expect(failed.styles).toEqual([]);
+    expect(failed.errors[0]?.error).toMatch(/styles list failed/);
+    expect((await listPixelStyles(null, repo, 'not configured')).errors).toEqual([{ error: 'not configured' }]);
+  });
+
+  it('serves only listed reference PNGs inside <pkg>/styles', async () => {
+    const styles = join(forge, 'tools', 'pixelforge', 'styles');
+    mkdirSync(styles, { recursive: true });
+    writeFileSync(join(styles, 'look.png'), 'PNG');
+    writeFileSync(join(styles, 'notes.txt'), 'x');
+    writeFileSync(join(base, 'secret.png'), 'SECRET');
+    symlinkSync(join(base, 'secret.png'), join(styles, 'escape.png'));
+    const install = installFor(forge);
+    const listing = parsePixelStyleList({ styles: [style('s', join(styles, 'look.png'))], errors: [] });
+    listing.referencePaths.set('s/outside', join(base, 'secret.png'));
+    listing.referencePaths.set('s/escape', join(styles, 'escape.png'));
+    listing.referencePaths.set('s/notes', join(styles, 'notes.txt'));
+    listing.referencePaths.set('s/missing', join(styles, 'missing.png'));
+    expect(await resolveStyleReference(install, listing, 's', 'look')).toBe(join(styles, 'look.png'));
+    await expect(resolveStyleReference(install, listing, 's', 'unlisted')).rejects.toMatchObject({ status: 404 });
+    await expect(resolveStyleReference(install, listing, 'other', 'look')).rejects.toMatchObject({ status: 404 });
+    await expect(resolveStyleReference(install, listing, 's', '../look')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveStyleReference(install, listing, 's', 'outside')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveStyleReference(install, listing, 's', 'escape')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveStyleReference(install, listing, 's', 'notes')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveStyleReference(install, listing, 's', 'missing')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('drops schema defaults the style sets, keeps sent keys and keys the style does not set', () => {
+    const s = parsePixelStyleList({ styles: [{ ...style('s', '/a.png'), defaults: { colors: 128, quality: 'hd' }, tools: { 'image:map': { role: 'scene', defaults: { width: 768, tile: 32 }, references: [] } } }], errors: [] }).styles[0]!;
+    const input = { tool: 'image', description: 'x', kind: 'map', width: 256, height: 144, colors: 32, quality: 'hd', backend: 'codex', style: 's' };
+    expect(styleExplicitInput(input, { tool: 'image', description: 'x', kind: 'map', height: 144, style: 's' }, s)).toEqual({ tool: 'image', description: 'x', kind: 'map', height: 144, backend: 'codex', style: 's' });
+    expect(styleExplicitInput(input, { ...input }, s)).toEqual(input);
+    expect(styleExplicitInput({ tool: 'tileset', tileSize: 32, colors: 16 }, { tool: 'tileset' }, { ...s, tools: { tileset: { role: 't', defaults: { tile: 16 }, references: [] } } })).toEqual({ tool: 'tileset' });
+  });
+
+  it('passes the style id to the worker request unchanged', async () => {
+    const install = installFor(forge);
+    const python = join(forge, '.venv', 'bin', 'python');
+    writeFileSync(python, `#!/bin/sh\nprintf '%s' "$7" > "${join(forge, 'request.json')}"\necho '{"jobId":"j1","status":"queued"}'\n`);
+    chmodSync(python, 0o755);
+    expect(await startJob(install, repo, { tool: 'character8', description: 'knight', style: 'city-v0', palette: 'p-v0', backend: 'gpu' })).toEqual({ jobId: 'j1', status: 'queued' });
+    expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).toMatchObject({ tool: 'character8', style: 'city-v0', palette: 'p-v0' });
+  });
+});
+
 // Integration with the real PixelForge checkout when it is present on this machine.
 const realHome = process.env.PIXELFORGE_HOME ?? join(homedir(), 'ai-projects', 'PixelArt_Skorowid_Games');
 describe.skipIf(!existsSync(join(realHome, '.venv', 'bin', 'python')))('real PixelForge', () => {
@@ -319,4 +407,39 @@ describe.skipIf(!currentPkg || !existsSync(join(realHome, '.venv', 'bin', 'pytho
     symlinkSync(join(base, 'outside'), join(dir, 'export', 'web', 'bad-link'));
     await expect(exportPixelJob(install, repo, 'done', 'web')).rejects.toMatchObject({ status: 400 });
   }, 60_000);
+});
+
+// Opt in to a PixelForge checkout with style profiles (`jobcli styles list`, `create --style=<id>`).
+describe.skipIf(!currentPkg || !existsSync(join(realHome, '.venv', 'bin', 'python')))('current PixelForge styles', () => {
+  it('lists the styles and creates a job with style=<id> and the style palette', async () => {
+    clearPixelStyleCache();
+    const install = { ...installFor(realHome), pkg: currentPkg! };
+    const listing = await listPixelStyles(install, repo);
+    expect(listing.errors).toEqual([]);
+    const city = assertKnownStyle(listing, 'brinkrunners-city-v0');
+    expect(city.tools.character8?.references.length).toBeGreaterThan(0);
+    const ref = city.tools.character8!.references[0]!;
+    expect(await resolveStyleReference(install, listing, city.id, ref)).toMatch(/\.png$/);
+    // the palette the form offers with this style: the tool's, else the style's own
+    const palette = String(city.tools.character8!.defaults.palette ?? city.palette);
+    const started = await startJob(install, repo, { tool: 'character8', description: 'adult courier in a yellow jacket', style: city.id, palette, colors: 51, backend: 'gpu' });
+    const job = await readJob(join(jobsDir(repo), started.jobId));
+    expect(job.params.style).toMatchObject({ id: city.id });
+    // what the form sends when nothing was changed after the pre-fill: the style's own values apply
+    const plain = await startJob(install, repo, { tool: 'character8', description: 'adult courier', style: city.id, backend: 'gpu' });
+    const plainJob = await readJob(join(jobsDir(repo), plain.jobId));
+    expect(plainJob.params.style).toMatchObject({ id: city.id });
+    expect((plainJob.params.style as { explicit?: string[] }).explicit ?? []).not.toContain('colors');
+    const scene = await startJob(install, repo, { tool: 'image', description: 'night street', kind: 'scene', style: city.id, backend: 'gpu' });
+    const sceneJob = await readJob(join(jobsDir(repo), scene.jobId));
+    expect(sceneJob.params.style).toMatchObject({ id: city.id });
+    for (const key of ['colors', 'width', 'height']) expect((sceneJob.params.style as { explicit?: string[] }).explicit ?? []).not.toContain(key);
+    expect(started.status).toBe('queued');
+    // a style reference IMAGE upload next to the style id stays a reference image
+    const uploads = join(repo, 'assets', 'pixel-uploads');
+    mkdirSync(uploads, { recursive: true });
+    execFileSync(install.python, ['-c', 'from PIL import Image; import sys; Image.new("RGBA", (16,16), (120,50,20,255)).save(sys.argv[1])', join(uploads, 'ref.png')]);
+    const both = await startJob(install, repo, { tool: 'ui', items: ['button'], theme: 'neon', style: city.id, styles: ['ref.png'], backend: 'gpu' });
+    expect((await readJob(join(jobsDir(repo), both.jobId))).params.style).toMatchObject({ id: city.id });
+  }, 120_000);
 });

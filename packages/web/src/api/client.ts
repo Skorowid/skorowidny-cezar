@@ -9,6 +9,7 @@ import type {
   PixelJob,
   PixelJobList,
   PixelStudioStatus,
+  PixelStyleList,
   PixelUploadResult,
   SetPixelStudioHomeInput,
   SetPixelStudioProjectInput,
@@ -3273,6 +3274,16 @@ export async function syncPixelGpuQueue(): Promise<PixelGpuSyncResult> {
     await cez.api.v1.p[':projectId']['pixel-studio']['gpu-queue'].sync.$post({ param: { projectId: queryScope() } }),
     '/pixel-studio/gpu-queue/sync',
   )
+}
+
+/** PixelForge style profiles for the Generate form's Style select (empty list + errors when unavailable). */
+export async function getPixelStyles(opts?: ReadOptions): Promise<PixelStyleList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].styles.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/styles')
+}
+
+/** Same-origin URL of a style reference PNG (only names the styles listing returned are served). */
+export function pixelStyleReferenceUrl(styleId: string, name: string): string {
+  return apiPath(`/pixel-studio/styles/${encodeURIComponent(styleId)}/references/${encodeURIComponent(name)}`)
 }
 
 /** Same-origin URL of a job file (PNG, JSON, .aseprite) — for <img>, fetch and downloads. */

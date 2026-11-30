@@ -13,8 +13,10 @@ import type {
   PixelStudioProject,
   PixelStudioProjectStatus,
   PixelStudioStatus,
+  PixelStyle,
+  PixelStyleList,
 } from '@open-mercato/cezar-contract';
-import { pixelJobStatusSchema, pixelJobToolSchema } from '@open-mercato/cezar-contract';
+import { pixelJobStatusSchema, pixelJobToolSchema, pixelStyleSchema } from '@open-mercato/cezar-contract';
 import { privateMcpPath } from '../core/private-mcp.ts';
 import { parseMcpFile, readTextOrNull, setPrivateMcpServer, type McpWriteOps } from '../core/private-mcp-write.ts';
 
@@ -509,6 +511,120 @@ export async function exportPixelJob(install: PixelForgeInstall, projectRoot: st
     const stderr = (err as { stderr?: string }).stderr ?? '';
     throw new PixelStudioRefusal(`PixelForge export failed: ${stderr.trim().split('\n').slice(-1)[0] || 'error'}`, 409);
   }
+}
+
+// ---- style profiles (PixelForge `jobcli styles list`) -------------------------------------------
+
+/** A listing for the browser plus the absolute reference paths only the server sees. */
+export interface PixelStyleListing extends PixelStyleList {
+  /** `<styleId>/<reference name>` → absolute PNG path as PixelForge reported it. */
+  referencePaths: Map<string, string>;
+}
+
+const STYLE_CACHE_MS = 15_000;
+const styleCache = new Map<string, { at: number; listing: Promise<PixelStyleListing> }>();
+
+/** Forget cached listings (tests; a new PixelForge home). */
+export function clearPixelStyleCache(): void {
+  styleCache.clear();
+}
+
+const rawStyleListSchema = z.object({
+  styles: z.array(z.unknown()),
+  errors: z.array(z.object({ id: z.string().optional(), error: z.string() }).passthrough()).default([]),
+});
+
+/** Parse `styles list` output: invalid entries become errors, reference paths are kept server-side. */
+export function parsePixelStyleList(raw: unknown): PixelStyleListing {
+  const listing: PixelStyleListing = { styles: [], errors: [], referencePaths: new Map() };
+  const parsed = rawStyleListSchema.safeParse(raw);
+  if (!parsed.success) {
+    listing.errors.push({ error: 'PixelForge styles list answered an unexpected shape' });
+    return listing;
+  }
+  for (const e of parsed.data.errors) listing.errors.push({ ...(e.id ? { id: e.id } : {}), error: e.error });
+  for (const entry of parsed.data.styles) {
+    const style = pixelStyleSchema.safeParse(entry);
+    const id = (entry as { id?: unknown } | null)?.id;
+    if (!style.success) {
+      listing.errors.push({ ...(typeof id === 'string' ? { id } : {}), error: 'style entry is not valid' });
+      continue;
+    }
+    listing.styles.push(style.data);
+    for (const ref of (entry as { references?: unknown }).references as Array<{ name?: unknown; path?: unknown }>) {
+      if (typeof ref?.name === 'string' && typeof ref.path === 'string' && isAbsolute(ref.path)) {
+        listing.referencePaths.set(`${style.data.id}/${ref.name}`, ref.path);
+      }
+    }
+  }
+  return listing;
+}
+
+/**
+ * The style profiles of the PixelForge install (`jobcli --json styles list`), cached briefly. Never
+ * throws: a missing install, an old PixelForge without `styles` or bad output gives an empty list
+ * with the reason in `errors`.
+ */
+export function listPixelStyles(install: PixelForgeInstall | null, projectRoot: string, problem?: string): Promise<PixelStyleListing> {
+  if (!install) return Promise.resolve({ styles: [], errors: [{ error: problem ?? 'PixelForge is not configured' }], referencePaths: new Map() });
+  const key = `${install.python}\0${install.pkg}`;
+  const hit = styleCache.get(key);
+  if (hit && Date.now() - hit.at < STYLE_CACHE_MS) return hit.listing;
+  const listing = (async (): Promise<PixelStyleListing> => {
+    try {
+      const code = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge.jobcli"; runpy.run_module("pixelforge.jobcli", run_name="__main__")';
+      const result = await execFileP(install.python, ['-I', '-c', code, install.pkg, '--json', 'styles', 'list'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
+      return parsePixelStyleList(JSON.parse(result.stdout));
+    } catch (err) {
+      const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
+      styleCache.delete(key);
+      return { styles: [], errors: [{ error: `PixelForge styles list failed: ${stderr || (err as Error).message}` }], referencePaths: new Map() };
+    }
+  })();
+  styleCache.set(key, { at: Date.now(), listing });
+  return listing;
+}
+
+const STYLE_REF_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
+
+/** A style reference PNG: only a (style, name) pair of the current listing, inside `<pkg>/styles/`. */
+export async function resolveStyleReference(install: PixelForgeInstall, listing: PixelStyleListing, styleId: string, name: string): Promise<string> {
+  if (!STYLE_REF_NAME_RE.test(name)) throw new PixelStudioRefusal('invalid reference name', 400);
+  const listed = listing.referencePaths.get(`${styleId}/${name}`);
+  if (!listed) throw new PixelStudioRefusal(`unknown style reference ${styleId}/${name}`, 404);
+  let root: string;
+  let path: string;
+  try {
+    root = await realpath(join(install.pkg, 'styles'));
+    path = await realpath(listed);
+  } catch {
+    throw new PixelStudioRefusal('style reference not found', 404);
+  }
+  if (!path.startsWith(root + sep)) throw new PixelStudioRefusal('style reference outside the styles directory', 400);
+  if (!path.toLowerCase().endsWith('.png')) throw new PixelStudioRefusal('file type not served', 400);
+  return path;
+}
+
+/** A listed style for a job request, or a refusal naming the available ones. */
+export function assertKnownStyle(listing: PixelStyleListing, styleId: string): PixelStyle {
+  const style = listing.styles.find((s) => s.id === styleId);
+  if (style) return style;
+  const available = listing.styles.map((s) => s.id).join(', ') || 'none';
+  throw new PixelStudioRefusal(`unknown PixelForge style ${styleId} (available: ${available})`, 400);
+}
+
+/**
+ * With a style, a value the request did not carry (a schema default such as `colors: 16` or
+ * `quality: hd`) must not override what the style sets: drop defaulted keys the style's defaults
+ * name (style-wide or for this tool / image kind). Sent keys and keys the style does not set stay.
+ */
+export function styleExplicitInput<T extends { tool: string }>(input: T, raw: unknown, style: PixelStyle): T {
+  const sent = new Set(raw && typeof raw === 'object' ? Object.keys(raw) : []);
+  const kind = (input as { kind?: unknown }).kind;
+  const key = input.tool === 'image' && typeof kind === 'string' && kind !== 'scene' ? `image:${kind}` : input.tool;
+  const styled = new Set([...Object.keys(style.defaults), ...Object.keys(style.tools[key]?.defaults ?? {})]);
+  const names = (k: string) => [k, k.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`), k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`), ...(k === 'tileSize' ? ['tile'] : [])];
+  return Object.fromEntries(Object.entries(input).filter(([k]) => k === 'tool' || sent.has(k) || !names(k).some((n) => styled.has(n)))) as T;
 }
 
 // ---- GPU queue ----------------------------------------------------------------------------------

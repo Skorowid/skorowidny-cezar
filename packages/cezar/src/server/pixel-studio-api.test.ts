@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelStudioStatusSchema } from '@open-mercato/cezar-contract';
+import { pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelStudioStatusSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
+import { clearPixelStyleCache } from '../pixel-studio/pixel-studio.ts';
 import { RunStore } from '../runs/store.ts';
 import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -169,6 +170,60 @@ describe('Pixel Studio API', () => {
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body).toMatchObject({ paths: { image: 'export/web/atlas.png', json: 'export/web/atlas.json' } });
   }, 60_000);
+
+  it('lists style profiles, serves only listed references inside styles/ and checks job styles', async () => {
+    clearPixelStyleCache();
+    const empty = pixelStyleListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles')).json());
+    expect(empty.styles).toEqual([]);
+    expect(empty.errors[0]?.error).toMatch(/not configured/);
+    const styles = join(forge, 'tools', 'pixelforge', 'styles');
+    mkdirSync(styles, { recursive: true });
+    writeFileSync(join(styles, 'look.png'), 'PNGLOOK');
+    writeFileSync(join(base, 'secret.png'), 'SECRET');
+    const listing = {
+      project: null,
+      styles: [{
+        id: 'city-v0', name: 'City', palette: 'city-pal', defaults: { colors: 51 },
+        references: [{ name: 'look', role: 'look', path: join(styles, 'look.png') }, { name: 'secret', role: 'look', path: join(base, 'secret.png') }],
+        tools: { character8: { role: 'character', defaults: { palette: 'city-pal' }, references: ['look'] } },
+      }],
+      errors: [],
+    };
+    writeFileSync(join(forge, 'listing.json'), JSON.stringify(listing));
+    // python stand-in: `styles list` prints the listing, a worker `create` answers a job id
+    writeFileSync(join(forge, '.venv', 'bin', 'python'), `#!/bin/sh\nif [ "$5" = create ]; then printf '%s' "$7" > "${join(forge, 'request.json')}"; echo '{"jobId":"j9","status":"queued"}'; else cat "${join(forge, 'listing.json')}"; fi\n`);
+    chmodSync(join(forge, '.venv', 'bin', 'python'), 0o755);
+    expect((await apiRequest(app, '/api/v1/workspace/pixel-studio', json('PUT', { home: forge }))).status).toBe(200);
+    const list = pixelStyleListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles')).json());
+    expect(list.styles.map((s) => s.id)).toEqual(['city-v0']);
+    expect(JSON.stringify(list)).not.toContain(styles);
+    const png = await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/city-v0/references/look');
+    expect(png.status).toBe(200);
+    expect(png.headers.get('content-type')).toBe('image/png');
+    expect(await png.text()).toBe('PNGLOOK');
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/city-v0/references/secret')).status).toBe(400);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/city-v0/references/other')).status).toBe(404);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/nope/references/look')).status).toBe(404);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/city-v0/references/..%2F..%2Fsecret')).status).toBe(400);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/styles/Bad%20Id/references/look')).status).toBe(400);
+    const post = (body: unknown) => apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs', json('POST', body));
+    const unknown = await post({ tool: 'character8', description: 'knight', style: 'village-v1' });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error: string }).error).toMatch(/unknown PixelForge style village-v1/);
+    expect((await post({ tool: 'character8', description: 'knight', palette: 'city-pal' })).status).toBe(400);
+    const started = await post({ tool: 'character8', description: 'knight', style: 'city-v0', palette: 'city-pal', backend: 'gpu' });
+    expect(started.status).toBe(201);
+    const request = JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'));
+    expect(request).toMatchObject({ tool: 'character8', style: 'city-v0', palette: 'city-pal', quality: 'hd', view: 'low top-down' });
+    // the schema default colours (16) must not override the style's colours (51)
+    expect(request).not.toHaveProperty('colors');
+    expect((await post({ tool: 'character8', description: 'knight', style: 'city-v0', colors: 24, backend: 'gpu' })).status).toBe(201);
+    expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).toMatchObject({ colors: 24 });
+    const plain = await post({ tool: 'character8', description: 'knight', backend: 'gpu' });
+    expect(plain.status).toBe(201);
+    expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).toMatchObject({ colors: 16 });
+    expect(JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'))).not.toHaveProperty('style');
+  });
 
   it('lists the GPU queue', async () => {
     const q = pixelGpuQueueSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/gpu-queue')).json());

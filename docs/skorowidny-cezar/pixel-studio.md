@@ -1,6 +1,6 @@
 # Pixel Studio — PixelForge pixel-art tools in cezar
 
-Author: Skorowid · Version 0.2 · 2026-11-24 · Status: implemented on branch `feat/pixel-studio-all-tools`, not deployed
+Author: Skorowid · Version 0.3 · 2026-11-30 · Status: style profiles implemented on branch `feat/pixel-studio-styles`, not deployed (0.2: all tools)
 
 Requirements: repo `Skorowid/PixelArt_Skorowid_Games` — `docs/BRD.md` BR-04, `docs/frd/FRD-010-cezar-pixel-studio.md`, decisions D-003, D-008, D-020, D-021, T-003, T-006.
 
@@ -33,9 +33,44 @@ The shared, unchanged-behaviour writer for `mcp.local.json` (Meshy and Pixel Stu
 | `POST …/jobs/:jobId/export` `{format}` | export a completed job; returns `{paths}` relative to the job directory |
 | `POST …/jobs/:jobId/process`, `…/collect` | re-run post-processing; collect a GPU job from `gpu-queue/` |
 | `POST /api/v1/p/:projectId/pixel-studio/uploads` | multipart `file` (PNG/JPEG/WebP image or JSON metadata ≤ 10 MB) → `{name}` in `assets/pixel-uploads/`; sketches, concepts, style references, masks, images to edit are referenced by that name |
+| `GET /api/v1/p/:projectId/pixel-studio/styles` | PixelForge style profiles `{styles, errors}` from `jobcli --json styles list` (cached 15 s); never fails — no install, an old PixelForge or bad output give an empty list with the reason in `errors`; file paths are stripped |
+| `GET …/styles/:styleId/references/:name` | a style reference PNG, only when `(styleId, name)` is in the current listing and its realpath is inside `<pkg>/styles/` (else 404/400), `nosniff`, sandbox CSP |
 | `GET …/gpu-queue`, `POST …/gpu-queue/sync` | sync = `git pull --rebase --autostash`, `git add gpu-queue`, commit, push — only that folder |
 
-Writes and process starts need the local-machine capability (hosted cockpit: 409), like Meshy.
+Writes and process starts need the local-machine capability (hosted cockpit: 409), like Meshy. The styles listing and
+reference images are read-only and also served on a hosted cockpit.
+
+## Style profiles (project "Style" select)
+
+PixelForge style profiles (`tools/pixelforge/styles/*`, e.g. `brinkrunners-city-v0`, `brinkrunners-trimetric`) bundle a
+camera, reference images, palette, processing and QA for one project look. Pixel Studio reads them with
+`jobcli --json styles list` through the configured install (`listPixelStyles` in `pixel-studio.ts`); nothing about a
+style is hard-coded in cezar.
+
+- **Form.** Generate (and the forms of the other tools) has a **Style** select right after Tool: "None (today's
+  behaviour)" plus every listed style (label = name, value = id). Choosing a style pre-fills the fields the form has —
+  View, Palette, Colors, Quality, Outline, Shading, Detail, and Width/Height for scenes — from
+  `styles[i].tools[<tool>].defaults` (`image`, `image:map`, `image:object` for the image kinds), falling back to the
+  style's own `defaults`; other keys (processing, pitch, downscale, palette mode, …) are ignored. It shows the
+  reference thumbnails PixelForge attaches (`tools[<tool>].references`, captions `name · role`). The Style reference
+  upload stays an optional extra reference image. Changing the tool or image kind re-applies that tool's defaults.
+- **What is sent.** With a style the request carries `style: <id>` and, of the style-settable fields (`view`,
+  `palette`, `colors`, `quality`, `outline`, `shading`, `detail`, `width`, `height`, `size`, `tileSize`), only those the
+  user changed after the pre-fill — so the style's own values and processing apply. A style number outside the form's
+  range (e.g. `colors: 128`, `width: 768`) is shown read-only as `128 (style)` with a Change button and is not sent
+  unless changed. The server also drops schema defaults the browser did not send when the style names that key
+  (`styleExplicitInput`), so `colors: 16` / `quality: hd` defaults never override a style. "None" sends no `style`
+  key and nothing changes from before.
+- **Server checks.** A job with a style id not in the listing is refused (400) before PixelForge runs — an older
+  PixelForge would otherwise read the id as a reference image path. The worker maps `style` generically to
+  `jobcli create --style=<id>`; uploaded style reference images still go as `--style=<path>`.
+- **Contract.** Every image-tool branch of `createPixelJobInputSchema` has optional `style` (`/^[a-z0-9][a-z0-9-]{0,63}$/`);
+  there are no audio tools in Pixel Studio. `palette` accepts the Lospec presets, or any preset name (same pattern)
+  only together with `style` (e.g. `brinkrunners-v0`); PixelForge validates the name. The listing is
+  `pixelStyleListSchema` (`styles[]` with `id, name, project, status, use_for, palette, key_color, camera, defaults,
+  references[{name, role, description, default}], tools{<tool>: {role, defaults, references}}`, `errors[]`).
+- **Library.** Job cards and the viewer show `params.style.id`; after processing the viewer shows `qa.style.ok` or
+  the failed style checks.
 
 ## Decision T-006 (technical)
 
@@ -61,7 +96,13 @@ the Codex generator.
 - `packages/cezar/src/pixel-studio/pixel-studio.test.ts` — config, status, MCP entry, job listing, file guard, GPU sync
   (fake git), and an integration test with the real checkout when present (`PIXELFORGE_HOME`).
 - `packages/cezar/src/server/pixel-studio-api.test.ts` — the routes, validation, path traversal, refusal without install.
-- `packages/web/src/routes/pixel-studio/pixel-studio-model.test.ts` — sheet parsing, tag playback timing, forms.
+- `packages/web/src/routes/pixel-studio/pixel-studio-model.test.ts` — sheet parsing, tag playback timing, forms, style
+  defaults / references / payload.
+- `packages/web/src/routes/pixel-studio/pixel-studio-route.test.tsx` — forms, export, the Style select (options,
+  pre-fill, sent fields, read-only style values, None), job style display.
+- `packages/cezar/src/pixel-studio/pixel-studio-contract.test.ts` — the job contract incl. `style` and style palettes.
+- Style tests: listing parse/cache/failure, reference guard (unlisted names, paths outside `styles/`, symlinks), style
+  checks on `POST …/jobs`, and with `PIXELFORGE_TEST_PKG` a real `styles list` + `create --style=<id>` (`params.style.id`).
 - Nav/settings expectation lists updated (`nav-items.test.ts`, `app-shell.test.tsx`, `settings.test.tsx`).
 
 ## All PixelForge tools (D-021)

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import type { PixelJob } from '@open-mercato/cezar-api-client'
+import type { PixelJob, PixelStyle } from '@open-mercato/cezar-api-client'
 
-import { TOOL_LABEL, editSourceOptions, frameAt, parseItems, parseSheet, qaSummary, referenceOptions, tagSequence } from './pixel-studio-model'
+import { PALETTES, TOOL_LABEL, editSourceOptions, frameAt, jobStyle, paletteOptions, parseItems, styledPayload, parseSheet, qaSummary, referenceOptions, styleFormDefaults, styleReferences, styleToolKey, tagSequence } from './pixel-studio-model'
 
 // Fork feature (docs/skorowidny-cezar/pixel-studio.md). Author: Skorowid.
 
@@ -97,3 +97,59 @@ it('labels every additional PixelForge tool', () => {
     expect(TOOL_LABEL[tool]).toBeTruthy()
   }
 })
+
+describe('style profiles', () => {
+  const style: PixelStyle = {
+    id: 'city-v0', name: 'City', palette: 'brinkrunners-v0',
+    defaults: { quality: 'hd', outline: 'selective', shading: 'detailed', detail: 'high', colors: 51 },
+    references: [{ name: 'sample-0', role: 'look', description: 'sample' }, { name: 'plate', role: 'look' }],
+    tools: {
+      character8: { role: 'character', defaults: { palette: 'brinkrunners-v0', view: 'low top-down', colors: 99, outline: 'glow' }, references: ['sample-0', 'gone'] },
+      image: { role: 'scene', defaults: { width: 384, height: 256, palette: 'brinkrunners-v0' }, references: ['plate'] },
+      'image:object': { role: 'prop', defaults: { width: 900 }, references: [] },
+    },
+  }
+
+  it('maps form tools to style tool keys', () => {
+    expect(styleToolKey('character8')).toBe('character8')
+    expect(styleToolKey('image', 'scene')).toBe('image')
+    expect(styleToolKey('image', 'map')).toBe('image:map')
+    expect(styleToolKey('image', 'object')).toBe('image:object')
+  })
+
+  it('pre-fills only fields the form has, with the style\'s own numbers', () => {
+    expect(styleFormDefaults(style, 'character8')).toEqual({ view: 'low top-down', palette: 'brinkrunners-v0', colors: 99, quality: 'hd', outline: 'selective', shading: 'detailed', detail: 'high' })
+    expect(styleFormDefaults(style, 'image', 'scene')).toMatchObject({ width: 384, height: 256, colors: 51 })
+    expect(styleFormDefaults(style, 'image', 'object')).toMatchObject({ width: 900 })
+    const area: PixelStyle = { ...style, tools: { image: { role: 'scene', defaults: { colors: 128, width: 768, height: 512, downscale: 'area', scale_divisor: 2, palette_mode: 'limit', colour_cap: 128 }, references: [] } } }
+    expect(styleFormDefaults(area, 'image', 'scene')).toEqual({ colors: 128, width: 768, height: 512, quality: 'hd', outline: 'selective', shading: 'detailed', detail: 'high' })
+    expect(styleFormDefaults(style, 'vfx')).toEqual({ colors: 51, quality: 'hd', outline: 'selective', shading: 'detailed', detail: 'high' })
+  })
+
+  it('lists the reference images of a tool with roles', () => {
+    expect(styleReferences(style, 'character8')).toEqual([{ name: 'sample-0', role: 'look', description: 'sample' }, { name: 'gone', role: 'reference' }])
+    expect(styleReferences(style, 'image', 'map')).toEqual([])
+    expect(styleReferences(style, 'image', 'scene')).toEqual([{ name: 'plate', role: 'look' }])
+  })
+
+  it('sends only edited style fields with a style and leaves None unchanged', () => {
+    const input = { tool: 'character8' as const, description: 'knight', colors: 51, palette: 'p-v0', quality: 'hd' as const, view: 'side' as const, size: 48, backend: 'codex' as const }
+    expect(styledPayload(input, '', new Set())).toBe(input)
+    expect(styledPayload(input, 'city-v0', new Set())).toEqual({ tool: 'character8', description: 'knight', backend: 'codex', style: 'city-v0' })
+    expect(styledPayload(input, 'city-v0', new Set(['colors', 'view']))).toEqual({ tool: 'character8', description: 'knight', backend: 'codex', colors: 51, view: 'side', style: 'city-v0' })
+  })
+
+  it('adds the style palette to the presets only when it is another one', () => {
+    expect(paletteOptions('')).toEqual([...PALETTES])
+    expect(paletteOptions('pico-8')).toEqual([...PALETTES])
+    expect(paletteOptions('brinkrunners-v0')).toEqual([...PALETTES, 'brinkrunners-v0'])
+  })
+
+  it('reads the style a job recorded and its QA', () => {
+    const base = { params: {}, qa: {} }
+    expect(jobStyle(base)).toBeNull()
+    expect(jobStyle({ params: { style: { id: 'city-v0', name: 'City' } }, qa: {} })).toEqual({ id: 'city-v0', failed: [] })
+    expect(jobStyle({ params: { style: { id: 'city-v0' } }, qa: { style: { ok: false, failed: ['brightness'] } } })).toEqual({ id: 'city-v0', ok: false, failed: ['brightness'] })
+  })
+})
+

@@ -1,4 +1,4 @@
-import type { PixelJob } from '@open-mercato/cezar-api-client'
+import type { PixelJob, PixelStyle } from '@open-mercato/cezar-api-client'
 
 /**
  * Pure logic of the Pixel Studio page (fork; docs/skorowidny-cezar/pixel-studio.md): reading the
@@ -122,6 +122,94 @@ export function qaSummary(qa: Record<string, unknown>): Array<[string, string]> 
 }
 
 export const PALETTES = ['endesga-32', 'resurrect-64', 'sweetie-16', 'pico-8', 'apollo'] as const
+
+// ---- PixelForge style profiles (`jobcli styles list`) ----------------------------------------------
+
+/** Key of `style.tools` for a form tool: PixelForge tool names, `image` (scene), `image:map`, `image:object`. */
+export function styleToolKey(tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): string {
+  return tool === 'image' && kind && kind !== 'scene' ? `image:${kind}` : tool
+}
+
+export interface StyleFormDefaults {
+  view?: 'side' | 'low top-down' | 'high top-down'
+  palette?: string
+  colors?: number
+  quality?: 'standard' | 'hd'
+  outline?: 'black' | 'colored' | 'selective' | 'lineless'
+  shading?: 'flat' | 'basic' | 'medium' | 'detailed' | 'highly-detailed'
+  detail?: 'low' | 'medium' | 'high'
+  width?: number
+  height?: number
+}
+
+const oneOf = <T extends string>(values: readonly T[], v: unknown): T | undefined => (typeof v === 'string' && (values as readonly string[]).includes(v) ? (v as T) : undefined)
+const positiveInt = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.round(v) : undefined)
+
+/**
+ * Form values a style suggests for a tool (`tools[<key>].defaults`, falling back to the style's own
+ * `defaults`): only fields the form has; other keys (processing, pitch, downscale, …) are ignored.
+ * Numbers are the style's own values: the form shows one outside its range read-only (`128 (style)`).
+ */
+export function styleFormDefaults(style: PixelStyle, tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): StyleFormDefaults {
+  const own = style.tools[styleToolKey(tool, kind)]?.defaults ?? {}
+  /** The tool's value when the form can show it, else the style-wide one. */
+  const pick = <T,>(key: string, read: (v: unknown) => T | undefined): T | undefined => read(own[key]) ?? read(style.defaults[key])
+  const paletteName = (v: unknown) => (typeof v === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(v) ? v : undefined)
+  const out: StyleFormDefaults = {
+    view: pick('view', (v) => oneOf(['side', 'low top-down', 'high top-down'] as const, v)),
+    palette: pick('palette', paletteName),
+    colors: pick('colors', positiveInt),
+    quality: pick('quality', (v) => oneOf(['standard', 'hd'] as const, v)),
+    outline: pick('outline', (v) => oneOf(['black', 'colored', 'selective', 'lineless'] as const, v)),
+    shading: pick('shading', (v) => oneOf(['flat', 'basic', 'medium', 'detailed', 'highly-detailed'] as const, v)),
+    detail: pick('detail', (v) => oneOf(['low', 'medium', 'high'] as const, v)),
+    width: pick('width', positiveInt),
+    height: pick('height', positiveInt),
+  }
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as StyleFormDefaults
+}
+
+/**
+ * Request fields a style may set. With a style, the form sends one of them only when the user changed
+ * it after the style pre-fill, so the style's own values (and its processing) apply otherwise.
+ */
+export const STYLE_FORM_KEYS = ['view', 'palette', 'colors', 'quality', 'outline', 'shading', 'detail', 'width', 'height', 'size', 'tileSize'] as const
+export type StyleFormKey = (typeof STYLE_FORM_KEYS)[number]
+
+/** The job request for the chosen style: `style` added, unedited style fields dropped; "None" changes nothing. */
+export function styledPayload<T extends object>(input: T, styleId: string, edited: ReadonlySet<string>): T {
+  if (!styleId) return input
+  const out: Record<string, unknown> = { ...input, style: styleId }
+  for (const key of STYLE_FORM_KEYS) if (!edited.has(key)) delete out[key]
+  return out as T
+}
+
+/** Reference images a style attaches for a tool, with their roles (names served by the references route). */
+export function styleReferences(style: PixelStyle, tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): Array<{ name: string; role: string; description?: string }> {
+  const names = style.tools[styleToolKey(tool, kind)]?.references ?? []
+  return names.map((name) => {
+    const ref = style.references.find((r) => r.name === name)
+    return { name, role: ref?.role ?? 'reference', ...(ref?.description ? { description: ref.description } : {}) }
+  })
+}
+
+/** Palette select options: the Lospec presets plus the current (style) palette when it is another one. */
+export function paletteOptions(current: string): string[] {
+  return current && !(PALETTES as readonly string[]).includes(current) ? [...PALETTES, current] : [...PALETTES]
+}
+
+/** What a job records about its style: `params.style.id` and, after processing, `qa.style`. */
+export function jobStyle(job: Pick<PixelJob, 'params' | 'qa'>): { id: string; ok?: boolean; failed: string[] } | null {
+  const style = job.params.style
+  const id = style && typeof style === 'object' && typeof (style as { id?: unknown }).id === 'string' ? (style as { id: string }).id : typeof style === 'string' ? style : null
+  if (!id) return null
+  const qa = job.qa.style && typeof job.qa.style === 'object' ? (job.qa.style as { ok?: unknown; failed?: unknown }) : null
+  return {
+    id,
+    ...(typeof qa?.ok === 'boolean' ? { ok: qa.ok } : {}),
+    failed: Array.isArray(qa?.failed) ? qa.failed.map(String) : [],
+  }
+}
 
 /** Finished-job frames, or the sheet when frames are unavailable, as job-relative image references. */
 export function editSourceOptions(jobs: readonly PixelJob[]): Array<{ value: string; label: string }> {

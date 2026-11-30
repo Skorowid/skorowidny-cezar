@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createPixelJobInputSchema, pixelExportInputSchema } from '@open-mercato/cezar-contract';
+import { createPixelJobInputSchema, pixelExportInputSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
 
 const examples = [
   { tool: 'isometric', description: 'stone floor', edgeOutline: 'outer' },
@@ -37,5 +37,41 @@ describe('Pixel Studio job contract', () => {
   it('accepts only supported export formats', () => {
     for (const format of ['web', 'tiled', 'godot', 'unity']) expect(pixelExportInputSchema.safeParse({ format }).success).toBe(true);
     expect(pixelExportInputSchema.safeParse({ format: '../x' }).success).toBe(false);
+  });
+  it('accepts a style id on every tool and a style palette only together with a style', () => {
+    const all = [
+      ...examples,
+      { tool: 'character8', description: 'knight' },
+      { tool: 'animate', reference: 'upload:sprite.png' },
+      { tool: 'tileset', lower: 'grass', upper: 'dirt' },
+      { tool: 'image', description: 'street' },
+      { tool: 'ui', items: ['button'] },
+      { tool: 'edit', source: 'upload:a.png', instruction: 'add a hat' },
+    ];
+    for (const example of all) {
+      expect(createPixelJobInputSchema.parse({ ...example, style: 'brinkrunners-city-v0' }), example.tool).toMatchObject({ style: 'brinkrunners-city-v0' });
+      expect(createPixelJobInputSchema.parse(example)).not.toHaveProperty('style');
+    }
+    for (const style of ['Brinkrunners', '../x', '-a', 'a'.repeat(65), '', 'a b']) {
+      expect(createPixelJobInputSchema.safeParse({ tool: 'character8', description: 'knight', style }).success, style).toBe(false);
+    }
+    const styled = { tool: 'character8', description: 'knight', style: 'brinkrunners-city-v0' };
+    expect(createPixelJobInputSchema.safeParse({ ...styled, palette: 'brinkrunners-v0' }).success).toBe(true);
+    expect(createPixelJobInputSchema.safeParse({ ...styled, palette: '../etc' }).success).toBe(false);
+    expect(createPixelJobInputSchema.safeParse({ tool: 'character8', description: 'knight', palette: 'brinkrunners-v0' }).success).toBe(false);
+    expect(createPixelJobInputSchema.safeParse({ tool: 'tileset47', lower: 'a1', upper: 'b1', palette: 'endesga-32' }).success).toBe(true);
+  });
+  it('parses a styles listing and strips server-only paths', () => {
+    const listing = pixelStyleListSchema.parse({
+      styles: [{
+        id: 'brinkrunners-city-v0', name: 'City', project: 'brinkrunners', palette: 'brinkrunners-v0', key_color: '#00FF00',
+        camera: { name: 'v0', az: 0, el: 55, sentence: 'high angle' }, defaults: { colors: 51 },
+        references: [{ name: 'sample-0', role: 'look', path: '/abs/sample-0.png', sha256: 'x', default: true }],
+        tools: { character8: { role: 'character', defaults: { palette: 'brinkrunners-v0' }, references: ['sample-0'] } },
+      }],
+      errors: [{ id: 'broken', error: 'bad file' }],
+    });
+    expect(listing.styles[0]?.references[0]).toEqual({ name: 'sample-0', role: 'look', default: true });
+    expect(pixelStyleListSchema.safeParse({ styles: [{ id: 'Bad Id', name: 'x', defaults: {}, references: [], tools: {} }], errors: [] }).success).toBe(false);
   });
 });

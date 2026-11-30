@@ -6,7 +6,7 @@ import { z } from 'zod';
 // animation / tileset previews, a generation panel and the queue for the GPU cezar.
 // Workspace:  GET/PUT /workspace/pixel-studio, PUT /workspace/pixel-studio/projects/:projectId
 // Project:    /p/:projectId/pixel-studio/{jobs,jobs/:jobId,jobs/:jobId/file,jobs/:jobId/process,
-//             jobs/:jobId/collect,gpu-queue,gpu-queue/sync}
+//             jobs/:jobId/collect,gpu-queue,gpu-queue/sync,styles,styles/:styleId/references/:name}
 // Author: Skorowid
 
 export const pixelStudioProjectStatusSchema = z.enum(['connected', 'disconnected', 'foreign', 'broken', 'missing']);
@@ -78,6 +78,14 @@ const colors = z.number().int().min(4).max(64);
 const backend = z.enum(['codex', 'gpu']);
 /** Lospec presets shipped with PixelForge (tools/pixelforge/pixelforge/palettes). */
 export const pixelPalettePresetSchema = z.enum(['endesga-32', 'resurrect-64', 'sweetie-16', 'pico-8', 'apollo']);
+/** A PixelForge style profile id (`jobcli styles list`), e.g. `brinkrunners-city-v0`. */
+export const pixelStyleIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'must be a style id');
+/**
+ * A palette name: one of the Lospec presets, or — only together with `style` (checked on the whole
+ * input below) — any preset name such as a style's project palette (`brinkrunners-v0`); PixelForge
+ * validates the name.
+ */
+const paletteName = z.union([pixelPalettePresetSchema, z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'must be a palette name')]);
 const quality = z.enum(['standard', 'hd']);
 /** A file uploaded through POST …/pixel-studio/uploads (name only, never a path). */
 const uploadName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/);
@@ -86,13 +94,15 @@ const jobFileRef = z.string().max(500).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\
 
 const fileRef = z.union([jobFileRef, z.string().regex(/^upload:[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/)]);
 const look = {
+  /** PixelForge style profile (`jobcli create --style=<id>`): camera, references, palette, processing, QA. */
+  style: pixelStyleIdSchema.optional(),
   quality: quality.default('hd'),
   outline: z.enum(['black', 'colored', 'selective', 'lineless']).optional(),
   shading: z.enum(['flat', 'basic', 'medium', 'detailed', 'highly-detailed']).optional(),
   detail: z.enum(['low', 'medium', 'high']).optional(),
 };
 const newCommon = { backend: backend.default('codex'), ...look };
-const terrain = { lower: z.string().min(2).max(500), upper: z.string().min(2).max(500), tileSize: z.number().int().min(16).max(64).multipleOf(2).default(32), colors: colors.default(16), palette: pixelPalettePresetSchema.optional() };
+const terrain = { lower: z.string().min(2).max(500), upper: z.string().min(2).max(500), tileSize: z.number().int().min(16).max(64).multipleOf(2).default(32), colors: colors.default(16), palette: paletteName.optional() };
 
 export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
   z.object({
@@ -101,7 +111,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     size: size.default(48),
     colors: colors.default(16),
     view: z.enum(['side', 'low top-down', 'high top-down']).default('low top-down'),
-    palette: pixelPalettePresetSchema.optional(),
+    palette: paletteName.optional(),
     /** Concept art or a sketch (upload name): the character is redrawn from it. */
     concept: uploadName.optional(),
     /** Style reference images (upload names). */
@@ -120,7 +130,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     weapon: z.enum(['sword', 'staff', 'bow']).optional(),
     description: z.string().max(500).optional(),
     colors: colors.default(16),
-    palette: pixelPalettePresetSchema.optional(),
+    palette: paletteName.optional(),
     backend: backend.default('codex'),
     ...look,
   }).strict(),
@@ -130,7 +140,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     upper: z.string().min(2).max(500),
     tileSize: z.union([z.literal(16), z.literal(24), z.literal(32), z.literal(48), z.literal(64)]).default(32),
     colors: colors.default(16),
-    palette: pixelPalettePresetSchema.optional(),
+    palette: paletteName.optional(),
     backend: backend.default('codex'),
     ...look,
   }).strict(),
@@ -141,7 +151,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     width: z.number().int().min(16).max(512).default(256),
     height: z.number().int().min(16).max(512).default(144),
     colors: colors.default(32),
-    palette: pixelPalettePresetSchema.optional(),
+    palette: paletteName.optional(),
     backend: backend.default('codex'),
     ...look,
   }).strict(),
@@ -151,7 +161,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     theme: z.string().max(300).default(''),
     size: z.number().int().min(16).max(128).default(48),
     colors: colors.default(24),
-    palette: pixelPalettePresetSchema.optional(),
+    palette: paletteName.optional(),
     styles: z.array(uploadName).max(4).optional(),
     backend: backend.default('codex'),
     ...look,
@@ -167,15 +177,20 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     ...look,
   }).strict(),
 
-  z.object({ tool: z.literal('isometric'), description: z.string().min(3).max(2000), tileSize: z.number().int().min(16).max(64).default(32), blockHeight: z.number().int().min(0).max(128).default(0), colors: colors.default(16), palette: pixelPalettePresetSchema.optional(), edgeOutline: z.enum(['all', 'outer']).default('all'), ...newCommon }).strict(),
-  z.object({ tool: z.literal('platformer'), material: z.string().min(2).max(500), decoration: z.string().max(500).optional(), tileSize: z.number().int().min(16).max(32).default(32), colors: colors.default(16), palette: pixelPalettePresetSchema.optional(), edgeOutline: z.enum(['all', 'outer']).default('all'), ...newCommon }).strict(),
+  z.object({ tool: z.literal('isometric'), description: z.string().min(3).max(2000), tileSize: z.number().int().min(16).max(64).default(32), blockHeight: z.number().int().min(0).max(128).default(0), colors: colors.default(16), palette: paletteName.optional(), edgeOutline: z.enum(['all', 'outer']).default('all'), ...newCommon }).strict(),
+  z.object({ tool: z.literal('platformer'), material: z.string().min(2).max(500), decoration: z.string().max(500).optional(), tileSize: z.number().int().min(16).max(32).default(32), colors: colors.default(16), palette: paletteName.optional(), edgeOutline: z.enum(['all', 'outer']).default('all'), ...newCommon }).strict(),
   z.object({ tool: z.literal('tileset47'), ...terrain, ...newCommon }).strict(),
   z.object({ tool: z.literal('rotate'), reference: fileRef, direction: z.enum(['south','south-west','west','north-west','north','north-east','east','south-east','all']).default('east'), ...newCommon }).strict(),
   z.object({ tool: z.literal('resize'), reference: fileRef, size: z.number().int().min(1).max(512).default(48), ...newCommon }).strict(),
   z.object({ tool: z.literal('vfx'), description: z.string().min(3).max(2000), frames: z.number().int().min(4).max(16).default(8), size: z.number().int().min(8).max(128).default(48), colors: z.number().int().min(2).max(64).default(16), ...newCommon }).strict(),
   z.object({ tool: z.literal('interpolate'), start: fileRef.optional(), end: fileRef.optional(), sheet: fileRef.optional(), sheetJson: fileRef.optional(), instruction: z.string().max(2000).optional(), inbetweens: z.number().int().min(1).max(14).default(1), ...newCommon }).strict().refine((x) => Boolean((x.start && x.end && !x.sheet && !x.sheetJson) || (!x.start && !x.end && x.sheet && x.sheetJson && x.instruction?.trim())), 'provide start and end or a sheet, its JSON and an instruction'),
 
-]);
+]).superRefine((input, ctx) => {
+  const palette = (input as { palette?: string }).palette;
+  if (palette !== undefined && !input.style && !pixelPalettePresetSchema.safeParse(palette).success) {
+    ctx.addIssue({ code: 'custom', path: ['palette'], message: `palette must be one of ${pixelPalettePresetSchema.options.join(', ')} unless a style is set` });
+  }
+});
 export type CreatePixelJobInput = z.input<typeof createPixelJobInputSchema>;
 
 export const createPixelJobResultSchema = z.object({ jobId: z.string(), status: pixelJobStatusSchema });
@@ -191,6 +206,45 @@ export type PixelGpuSyncResult = z.infer<typeof pixelGpuSyncResultSchema>;
 
 export const pixelUploadResultSchema = z.object({ name: z.string() });
 export type PixelUploadResult = z.infer<typeof pixelUploadResultSchema>;
+
+/**
+ * `GET /p/:projectId/pixel-studio/styles` — PixelForge `jobcli --json styles list`, without file
+ * paths (reference images are served by `styles/:styleId/references/:name`). `tools` is keyed by
+ * PixelForge tool name, plus `image` (kind scene), `image:map` and `image:object`.
+ */
+export const pixelStyleReferenceSchema = z.object({
+  name: z.string(),
+  role: z.string(),
+  description: z.string().optional(),
+  default: z.boolean().optional(),
+});
+export type PixelStyleReference = z.infer<typeof pixelStyleReferenceSchema>;
+export const pixelStyleToolSchema = z.object({
+  role: z.string(),
+  defaults: z.record(z.string(), z.unknown()),
+  references: z.array(z.string()),
+});
+export type PixelStyleTool = z.infer<typeof pixelStyleToolSchema>;
+export const pixelStyleSchema = z.object({
+  id: pixelStyleIdSchema,
+  name: z.string(),
+  project: z.string().nullable().optional(),
+  status: z.string().optional(),
+  use_for: z.string().optional(),
+  palette: z.string().nullable().optional(),
+  key_color: z.string().nullable().optional(),
+  camera: z.object({ name: z.string().optional(), sentence: z.string().optional() }).nullable().optional(),
+  defaults: z.record(z.string(), z.unknown()),
+  references: z.array(pixelStyleReferenceSchema),
+  tools: z.record(z.string(), pixelStyleToolSchema),
+});
+export type PixelStyle = z.infer<typeof pixelStyleSchema>;
+export const pixelStyleListSchema = z.object({
+  styles: z.array(pixelStyleSchema),
+  /** Style files PixelForge could not load, or why the listing failed (`id` absent then). */
+  errors: z.array(z.object({ id: z.string().optional(), error: z.string() })),
+});
+export type PixelStyleList = z.infer<typeof pixelStyleListSchema>;
 
 export const pixelExportInputSchema = z.object({ format: z.enum(['web', 'tiled', 'godot', 'unity']) }).strict();
 export const pixelExportResultSchema = z.object({ paths: z.record(z.string(), z.string()) });

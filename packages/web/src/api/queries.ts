@@ -87,6 +87,7 @@ import {
   getPixelGpuQueue,
   getPixelJobs,
   getPixelStudioStatus,
+  getPixelStyles,
   getSelfUpdate,
   getSelfUpdateDevelopment,
   refreshSelfUpdate,
@@ -181,6 +182,7 @@ export const queryKeys = {
   pixelStudio: {
     jobs: () => [queryScope(), 'pixel-studio', 'jobs'] as const,
     gpuQueue: () => [queryScope(), 'pixel-studio', 'gpu-queue'] as const,
+    styles: () => [queryScope(), 'pixel-studio', 'styles'] as const,
   },
   secrets: {
     allFor: (projectId: string) => ['secrets', projectId] as const,
@@ -2761,6 +2763,11 @@ export function usePixelJobs() {
     refetchInterval: (query) =>
       query.state.data?.jobs.some((j) => j.status === 'queued' || j.status === 'generating' || j.status === 'processing') ? 5_000 : false,
   })
+}
+
+/** PixelForge style profiles (`jobcli styles list` on the server). */
+export function usePixelStyles() {
+  return useQuery({ queryKey: queryKeys.pixelStudio.styles(), queryFn: ({ signal }) => getPixelStyles({ signal }), retry: false, staleTime: 60_000 })
 }
 
 export function usePixelGpuQueue() {

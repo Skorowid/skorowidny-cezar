@@ -357,7 +357,12 @@ import { usageLimitConfig, usageLimitMonitor } from '../workspace/usage-limit-mo
 import { setMeshyProjectInputSchema, type MeshyStatus } from '@open-mercato/cezar-contract';
 import {
   PixelStudioRefusal,
+  assertKnownStyle as assertKnownPixelStyle,
+  clearPixelStyleCache,
   exportPixelJob,
+  listPixelStyles,
+  resolveStyleReference as resolvePixelStyleReference,
+  styleExplicitInput as styleExplicitPixelInput,
   installFor as pixelInstallFor,
   installProblem as pixelInstallProblem,
   listJobs as listPixelJobs,
@@ -380,6 +385,7 @@ import {
 import {
   createPixelJobInputSchema,
   pixelExportInputSchema,
+  pixelStyleIdSchema,
   setPixelStudioHomeInputSchema,
   setPixelStudioProjectInputSchema,
   type PixelStudioStatus,
@@ -3489,6 +3495,7 @@ export function createApp(deps: ServerDeps) {
       if (!capabilities().localHandoff) return c.json({ error: 'Configure Pixel Studio on the machine hosting cezar.' }, 409);
       try {
         await setPixelHome(pixelPaths, c.req.valid('json').home);
+        clearPixelStyleCache();
       } catch (err) {
         if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
         throw err;
@@ -3545,7 +3552,15 @@ export function createApp(deps: ServerDeps) {
     .post('/pixel-studio/jobs', jsonZodValidator(createPixelJobInputSchema, { message: 'invalid Pixel Studio job' }), async (c) => {
       if (!capabilities().localHandoff) return c.json({ error: 'Start Pixel Studio jobs on the machine hosting cezar.' }, 409);
       try {
-        const started = await startPixelJob(await pixelInstall(), c.get('project').root, c.req.valid('json'));
+        const install = await pixelInstall();
+        let input = c.req.valid('json');
+        if (input.style) {
+          // An old PixelForge would read an unknown style id as a reference image path: check first.
+          const style = assertKnownPixelStyle(await listPixelStyles(install, c.get('project').root), input.style);
+          // Schema defaults the browser did not send must not override the style's own values.
+          input = styleExplicitPixelInput(input, await c.req.json(), style);
+        }
+        const started = await startPixelJob(install, c.get('project').root, input);
         return c.json(started, 201);
       } catch (err) {
         if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
@@ -3596,6 +3611,34 @@ export function createApp(deps: ServerDeps) {
         try {
           const name = await savePixelUpload(c.get('project').root, new Uint8Array(await file.arrayBuffer()), file.type);
           return c.json({ name }, 201);
+        } catch (err) {
+          if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+          throw err;
+        }
+      },
+    )
+    // Style profiles: read-only (also on a hosted cockpit); never fails — errors explain an empty list.
+    .get('/pixel-studio/styles', async (c) => {
+      const home = await readPixelHome(pixelPaths);
+      const install = home ? pixelInstallFor(home) : null;
+      const problem = install ? pixelInstallProblem(install) : 'PixelForge is not configured (Settings → Pixel Studio)';
+      const listing = await listPixelStyles(problem ? null : install, c.get('project').root, problem ?? undefined);
+      return c.json({ styles: listing.styles, errors: listing.errors });
+    })
+    .get(
+      '/pixel-studio/styles/:styleId/references/:name',
+      paramZodValidator(z.object({ styleId: pixelStyleIdSchema, name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/) })),
+      async (c) => {
+        try {
+          const install = await pixelInstall();
+          const { styleId, name } = c.req.valid('param');
+          const path = await resolvePixelStyleReference(install, await listPixelStyles(install, c.get('project').root), styleId, name);
+          return c.body(new Uint8Array(readFileSync(path)).buffer as ArrayBuffer, 200, {
+            'content-type': 'image/png',
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "default-src 'none'; sandbox",
+            'cache-control': 'no-cache',
+          });
         } catch (err) {
           if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
           throw err;
