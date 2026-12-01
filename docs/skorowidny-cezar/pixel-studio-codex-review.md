@@ -41,3 +41,18 @@ Przejrzano diff `3ca91c8a..863dc4b0`, kod i testy sprzątania oraz [changes.md](
 - `timeout 900 npx vitest run src/pixel-studio` w `packages/cezar`: PASS, 3 pliki, 41 testów passed, 6 skipped; npm wypisał ostrzeżenia konfiguracji i `ENOWORKSPACES`, lecz Vitest zakończył się kodem 0.
 
 Nie wykonywano instalacji, wdrożenia ani restartu cezar. Wynik ogranicza się do przeglądu i powyższych kontroli; sześć pominiętych testów nie stanowi dowodu działania z rzeczywistym PixelForge.
+
+## Re-review 5301e48e
+
+**Werdykt: APPROVE.** Nie stwierdzono nowej blokującej wady dla instalacji tej rewizji na jednoosobowej maszynie Linux/WSL.
+
+- **B1 — naprawione w zgłoszonym scenariuszu.** `packages/cezar/src/pixel-studio/pixel-studio.ts:454–490` nadaje procesowi znacznik środowiska i wyszukuje nim także osierocone procesy; `:502–521` zachowuje znalezione PID, ponawia skanowanie i eskaluje do SIGKILL. Test `pixel-studio-model3d.test.ts:219` tworzy po pierwszym skanie osieroconego potomka w nowej sesji, ignorującego SIGTERM, i sprawdza jego zakończenie.
+- **B2 — naprawione.** `pixel-studio.ts:602–613` ustawia `stopping` przed rozpoczęciem asynchronicznego sprzątania i odrzuca późniejsze dane stdout. Test `pixel-studio-model3d.test.ts:230` sprawdza późną linię z ID i odpowiedź 409.
+
+Pozostałe ograniczenia nie są blokujące w tym zakresie: znacznik środowiska nie gwarantuje identyfikacji procesu, który go usuwa przed uruchomieniem kolejnego procesu i zostaje osierocony pomiędzy skanami; `/proc` oraz widoczność środowiska są zależne od systemu i uprawnień. Ponowne użycie PID również jest teoretycznie możliwe podczas zatrzymywania. Nie wykazano, by normalny łańcuch PixelForge 216ab9d01 na jednoosobowym Linux/WSL wymagał takiego zachowania. Test syntetyczny nie jest dowodem dla wszystkich możliwych drzew procesów.
+
+Przejrzano diff `863dc4b0..5301e48e`, kod i testy wskazane w zleceniu oraz wpis zmian. PixelForge wskazany do instalacji: `PixelArt_Skorowid_Games` main `216ab9d01`; nie uruchamiano integracji z rzeczywistym PixelForge ani instalacji, wdrożenia lub restartu cezar.
+
+- `timeout 900 npm ci`: PASS; npm zgłosił 17 podatności w audycie zależności oraz ostrzeżenie o skrypcie instalacyjnym esbuild. Nie analizowano ich wpływu na tę zmianę.
+- `timeout 900 npm run typecheck`: PASS.
+- `timeout 900 npx vitest run src/pixel-studio` w `packages/cezar`: PASS, 3 pliki, 43 testy passed, 6 skipped. npm wypisał ostrzeżenia konfiguracji i `ENOWORKSPACES`, lecz Vitest zakończył się kodem 0. Pominięte testy nie dowodzą integracji z rzeczywistym PixelForge.
