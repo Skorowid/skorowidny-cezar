@@ -211,10 +211,14 @@ adds no building rules of its own.
   before the tiles worker (upload directory), the compose worker (output path) and a step's temporary output.
 - **Round 4/5 (R3-1, R3-3, R4-1): which mutations are checked.** `assertParentConfined` (the `realpath` of the
   destination's parent must lie inside the building directory's real path, else 400 "a building path leaves the
-  building directory" and the mutation is not performed) runs immediately before: the destination `rm`/`open` in the
-  copy helper, `mkdir` and old-faces removal in the tree copy, the `building.json` temporary write and `rename`, the
+  building directory" and the mutation is not performed) runs immediately before: the destination `rm` and, as a separate
+  fresh check after the removal, the destination `open` in the copy helper (check before removal, check before open,
+  parent re-check after the write), `mkdir` and old-faces removal in the tree copy, the `building.json` temporary write and `rename`, the
   export contract JSON rewrite, the `<step>/` removal and `rename`, the `paint/` and `painted/` `mkdir`, the face-sheet
   output removal, and (round 5) the `mkdtemp` of a step's temporary directory.
+  The bootstrap `mkdir` of the `assets`, `assets/buildings`, `<name>` and `assets/pixel-uploads` levels is not preceded by
+  `assertParentConfined`: each level gets a per-level symlink check before and the final `realpath` is verified after,
+  which detects but does not prevent a creation made through a swapped ancestor.
 - **Round 5 (R4-1): temporary-directory cleanup.** Both recursive removals of a step's temporary directory (the
   `finally` path and the deferred removal once a surviving worker's stop is confirmed, which keeps the R2-3 rule)
   run the same parent check immediately before, and additionally compare the path with what `mkdtemp` created

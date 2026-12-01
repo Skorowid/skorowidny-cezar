@@ -326,7 +326,7 @@ async function assertNoSymlink(projectRoot: string, ...paths: string[]): Promise
 }
 
 /** Test seams: run at the exact points of the check-then-use windows of `copyRegularFile` (round 3, R2-1). */
-export const buildingFsHooks: { afterSourceCheck?: (from: string) => Promise<void> | void; beforeDestCheck?: (to: string) => Promise<void> | void; afterWrite?: (to: string) => Promise<void> | void } = {};
+export const buildingFsHooks: { afterSourceCheck?: (from: string) => Promise<void> | void; beforeDestCheck?: (to: string) => Promise<void> | void; afterWrite?: (to: string) => Promise<void> | void; afterDestRemoval?: (to: string) => Promise<void> | void } = {};
 
 /** Refuse when the real path of `path`'s parent directory is not inside `confine` (a real directory path). */
 export async function assertParentConfined(confine: string, path: string): Promise<void> {
@@ -362,6 +362,8 @@ async function copyRegularFile(projectRoot: string, confine: string, from: strin
     const data = await src.readFile();
     await guardMutation(confine, to);
     await rm(to, { force: true });
+    await buildingFsHooks.afterDestRemoval?.(to);
+    await guardMutation(confine, to);
     let dst;
     try {
       dst = await open(to, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);

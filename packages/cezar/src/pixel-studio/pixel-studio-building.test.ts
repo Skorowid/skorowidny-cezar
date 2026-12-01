@@ -556,6 +556,19 @@ describe('building3d server module', () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
+  it('refuses a destination parent swapped for a symlink between the removal and the open; the outside directory stays empty', async () => {
+    const dir = await exportedBuilding();
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    buildingFsHooks.afterDestRemoval = (to) => {
+      if (!to.endsWith('reference-base.png')) return;
+      rmSync(join(dir, 'paint'), { recursive: true, force: true });
+      symlinkSync(outside, join(dir, 'paint'));
+    };
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
   it('fails when the destination parent is swapped right after the write (the window that stays open), without deleting outside', async () => {
     const dir = await exportedBuilding();
     const outside = join(base, 'outside');
