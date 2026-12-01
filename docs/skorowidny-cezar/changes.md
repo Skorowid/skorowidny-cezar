@@ -1,5 +1,19 @@
 # skorowidny-cezar changes
 
+## 2026-12-01 — Pixel Studio: Codex re-review B1/B2 (late orphans, late success)
+
+- Every PixelForge run gets `CEZ_PIXEL_TREE=<uuid>` in its environment; `treePids` finds descendants of the run and every
+  process carrying that marker, so a process started after the first scan that leaves the group and is orphaned is still
+  found. `stopProcessTree` keeps every PID it has seen, re-sends SIGTERM to newcomers on each 50 ms rescan, then SIGKILLs
+  on every rescan until nothing is left (re-review B1).
+- `startJob` ignores worker output once the timeout has fired: a job id printed while the worker is being stopped no
+  longer turns the 409 into a success; the anchors temp dir goes only after the stop finished (re-review B2).
+- Tests: orphaned late grandchild (new session, ignores SIGTERM, parent exits at once) is dead after the 409; late
+  job-id line still gives 409. Mutation check: without the marker the orphan test fails, without the guard the late
+  success test fails.
+- Verification: `npm run typecheck` PASS; `vitest run src/pixel-studio` 49 passed with `PIXELFORGE_TEST_PKG` = PixelArt
+  `main` `216ab9d01` `tools/pixelforge` (adds model3d character-chunky template and occlusion QA on top of `e4bbfce87`).
+
 ## 2026-12-01 — Pixel Studio: timeouts stop the whole PixelForge process tree (Codex review B1)
 
 - `startJob` spawns the worker in its own process group; on the create timeout `stopProcessTree` sends SIGTERM to the

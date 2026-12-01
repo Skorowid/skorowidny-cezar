@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, statSync, accessSync, constants, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -450,54 +451,74 @@ export interface StartedJob {
 }
 
 
-/** Linux: every live descendant of `root` (any process group or session), read from /proc. Empty elsewhere. */
-export function descendantPids(root: number): number[] {
+/** Environment variable that marks every process of one PixelForge run; children inherit it, also after reparenting. */
+export const TREE_MARK_ENV = 'CEZ_PIXEL_TREE';
+
+/** Spawn options for a PixelForge run: own process group plus an inherited marker (Codex review B1). */
+export function treeSpawnEnv(): { mark: string; env: NodeJS.ProcessEnv } {
+  const mark = randomUUID();
+  return { mark, env: { ...process.env, [TREE_MARK_ENV]: mark } };
+}
+
+/**
+ * Linux: live processes of one run, read from /proc: descendants of `root` (any group or session) and every process
+ * whose environment carries `mark` (found even after its parent died and it was reparented). Empty elsewhere.
+ */
+export function treePids(root: number, mark?: string): number[] {
   let entries: string[];
   try { entries = readdirSync('/proc'); } catch { return []; }
   const children = new Map<number, number[]>();
+  const marked: number[] = [];
+  const needle = mark ? `${TREE_MARK_ENV}=${mark}\0` : null;
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
     try {
       const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
       const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
       const list = children.get(ppid) ?? [];
-      list.push(Number(name));
+      list.push(pid);
       children.set(ppid, list);
-    } catch { /* process ended while scanning */ }
+    } catch { continue; /* process ended while scanning */ }
+    if (needle && pid !== process.pid) {
+      try { if (`${readFileSync(`/proc/${name}/environ`, 'latin1')}\0`.includes(needle)) marked.push(pid); } catch { /* other user or gone */ }
+    }
   }
-  const out: number[] = [];
-  const queue = [root];
-  while (queue.length) for (const pid of children.get(queue.shift()!) ?? []) { out.push(pid); queue.push(pid); }
-  return out;
+  const out = new Set<number>(marked);
+  const queue = [root, ...marked];
+  while (queue.length) for (const pid of children.get(queue.shift()!) ?? []) if (!out.has(pid)) { out.add(pid); queue.push(pid); }
+  out.delete(root);
+  return [...out];
 }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const signal = (pid: number, sig: NodeJS.Signals) => { try { process.kill(pid, sig); } catch { /* already gone */ } };
 
 /**
- * Stop a worker and everything it started (Codex review B1): SIGTERM to its process group and to every descendant
- * found in /proc (Chromium may run in its own group), wait up to `graceMs`, then SIGKILL what is left and wait again.
- * Resolves true when no process of the tree is alive any more.
+ * Stop a run and everything it started (Codex review B1): SIGTERM to its process group and to every process found by
+ * `treePids` (Chromium may run in its own session; orphans are found by the marker), repeated for processes that
+ * appear later; after `graceMs` SIGKILL on every rescan until none is left. Resolves true when no process is alive.
  */
-export async function stopProcessTree(child: { pid?: number }, graceMs = 5_000): Promise<boolean> {
+export async function stopProcessTree(child: { pid?: number }, mark?: string, graceMs = 5_000): Promise<boolean> {
   const pid = child.pid;
   if (!pid) return true;
-  const tree = () => [pid, ...descendantPids(pid)];
-  let known = tree();
-  const send = (sig: NodeJS.Signals) => { signal(-pid, sig); for (const p of known) signal(p, sig); };
-  const waitGone = async (ms: number) => {
+  const signalled = new Set<number>();
+  const seen = new Set<number>([pid]);
+  // remember every process ever found: an orphan is no longer a descendant of `pid` (and without a marker not found again)
+  const living = () => { for (const p of treePids(pid, mark)) seen.add(p); return [...seen].filter(alive); };
+  const round = async (sig: NodeJS.Signals, ms: number, every: boolean) => {
     const until = Date.now() + ms;
-    while (Date.now() < until) {
-      known = [...new Set([...known, ...tree()])];
-      if (!known.some(alive)) return true;
+    for (;;) {
+      signal(-pid, sig);
+      const now = living();
+      for (const p of now) if (every || !signalled.has(p)) { signal(p, sig); signalled.add(p); }
+      if (!now.length) return true;
+      if (Date.now() >= until) return false;
       await new Promise((r) => setTimeout(r, 50));
     }
-    return !known.some(alive);
   };
-  send('SIGTERM');
-  if (await waitGone(graceMs)) return true;
-  send('SIGKILL');
-  return waitGone(2_000);
+  if (await round('SIGTERM', graceMs, false)) return true;
+  return round('SIGKILL', 2_000, true);
 }
 
 /**
@@ -507,7 +528,8 @@ export async function stopProcessTree(child: { pid?: number }, graceMs = 5_000):
  */
 export function execTree(file: string, args: string[], opts: { cwd: string; timeout: number; maxBuffer: number }): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(file, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const { mark, env } = treeSpawnEnv();
+    const child = spawn(file, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true, env });
     let stdout = '';
     let stderr = '';
     let failure: Error | null = null;
@@ -515,7 +537,7 @@ export function execTree(file: string, args: string[], opts: { cwd: string; time
       if (failure) return;
       failure = Object.assign(new Error(message), { stdout, stderr });
       clearTimeout(timer);
-      void stopProcessTree(child).then(() => reject(failure));
+      void stopProcessTree(child, mark).then(() => reject(failure));
     };
     const timer = setTimeout(() => fail(`${file} timed out after ${opts.timeout} ms`), opts.timeout);
     const take = (which: 'stdout' | 'stderr') => (chunk: Buffer) => {
@@ -564,8 +586,10 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     if (typeof arg.mask === 'string') arg.mask = await safeUpload(arg.mask);
     if (typeof arg.concept === 'string') arg.concept = await safeUpload(arg.concept);
     if (Array.isArray(arg.styles)) arg.styles = await Promise.all(arg.styles.map((name) => safeUpload(String(name))));
+    const { mark, env } = treeSpawnEnv();
     const child = spawn(install.python, ['-I', '-c', WORKER, install.pkg, 'create', root, JSON.stringify(arg)], {
       cwd: projectRoot,
+      env,
       stdio: ['ignore', 'pipe', logFd],
       // own process group, so a timeout can stop the whole tree (PixelForge -> node renderer -> Chromium; Codex review B1)
       detached: true,
@@ -577,7 +601,7 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
       // worker is stopped so no job appears after the 409 (review N2); a half-created one may remain.
       const timer = setTimeout(() => {
         stopping = true;
-        void stopProcessTree(child).then((stopped) => reject(new PixelStudioRefusal(
+        void stopProcessTree(child, mark).then((stopped) => reject(new PixelStudioRefusal(
           stopped
             ? 'PixelForge did not create the job in time; the worker was stopped. Refresh the Library: a partly created job may be listed as failed'
             : 'PixelForge did not create the job in time; stopping the worker did not finish - check running processes. Refresh the Library',
@@ -585,6 +609,8 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
         )));
       }, timeoutMs ?? (input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000));
       child.stdout?.on('data', (chunk: Buffer) => {
+        // after the timeout fired the run is being stopped: a late job id must not turn the 409 into a success (review B2)
+        if (stopping) return;
         buf += chunk.toString('utf8');
         const nl = buf.indexOf('\n');
         if (nl !== -1) {

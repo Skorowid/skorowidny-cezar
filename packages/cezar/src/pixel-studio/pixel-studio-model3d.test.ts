@@ -216,6 +216,24 @@ describe('model3d server module', () => {
     expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
   }, 20_000);
 
+  it('also stops a process started after the first scan that leaves the group and is orphaned (re-review B1)', async () => {
+    // on SIGTERM the worker starts a new-session grandchild that ignores SIGTERM, then exits at once (orphaning it)
+    fakePython(`trap 'setsid sh -c "trap \\"\\" TERM; echo \\\$\\\$ > late.pid; exec sleep 30" & exit 0' TERM; echo $$ > worker.pid; while :; do sleep 0.1; done`);
+    const input = createPixelJobInputSchema.parse({ tool: 'model3d', template: 'sedan', anchors: anchors() });
+    await expect(startJob(install, repo, input, 500)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/worker was stopped/) });
+    const late = Number(readFileSync(join(forge, 'late.pid'), 'utf8'));
+    expect(late).toBeGreaterThan(0);
+    expect(isAlive(late)).toBe(false);
+  }, 20_000);
+
+  it('a job id printed after the timeout does not turn the 409 into a success (re-review B2)', async () => {
+    fakePython(`trap 'echo "{\\"jobId\\":\\"late\\",\\"status\\":\\"queued\\"}"; sleep 0.3; exit 0' TERM; echo $$ > worker.pid; while :; do sleep 0.1; done`);
+    const input = createPixelJobInputSchema.parse({ tool: 'model3d', template: 'sedan', anchors: anchors() });
+    await expect(startJob(install, repo, input, 500)).rejects.toMatchObject({ status: 409 });
+    expect(isAlive(Number(readFileSync(join(forge, 'worker.pid'), 'utf8')))).toBe(false);
+    expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
+  }, 20_000);
+
   it('execTree stops the whole tree on timeout and keeps stdout/stderr (review B1)', async () => {
     fakePython(`echo partial; echo oops >&2; ${treeWorker}`);
     const err = await execTree(install.python, [], { cwd: forge, timeout: 500, maxBuffer: 1 << 20 }).catch((e) => e);
