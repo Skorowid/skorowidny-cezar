@@ -564,6 +564,18 @@ export function execTree(file: string, args: string[], opts: { cwd: string; time
  * in the background (Codex takes 1–3 minutes per step). Its output goes to `<jobs>/worker.log`.
  */
 export async function startJob(install: PixelForgeInstall, projectRoot: string, input: CreatePixelJobInput & Record<string, unknown>, timeoutMs?: number): Promise<StartedJob> {
+  const { jobId, status } = await startJobTracked(install, projectRoot, input, timeoutMs);
+  return { jobId, status };
+}
+
+/** A started job plus its worker's lifetime: `exited` settles when the worker process ends, `stop` ends its whole tree. */
+export interface TrackedJob extends StartedJob {
+  exited: Promise<void>;
+  stop: () => Promise<boolean>;
+}
+
+/** `startJob` for callers that must wait for the worker itself (the building paint queue: one worker at a time). */
+export async function startJobTracked(install: PixelForgeInstall, projectRoot: string, input: CreatePixelJobInput & Record<string, unknown>, timeoutMs?: number): Promise<TrackedJob> {
   const root = jobsDir(projectRoot);
   await mkdir(root, { recursive: true });
   const arg: Record<string, unknown> = { ...input, queue: join(projectRoot, 'gpu-queue') };
@@ -593,6 +605,10 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
       stdio: ['ignore', 'pipe', logFd],
       // own process group, so a timeout can stop the whole tree (PixelForge -> node renderer -> Chromium; Codex review B1)
       detached: true,
+    });
+    const exited = new Promise<void>((done) => {
+      child.on('exit', () => done());
+      child.on('error', () => done());
     });
     const first = await new Promise<string>((resolveLine, reject) => {
       let buf = '';
@@ -624,7 +640,8 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
       });
     });
     child.unref();
-    return z.object({ jobId: z.string(), status: pixelJobStatusSchema }).parse(JSON.parse(first));
+    const started = z.object({ jobId: z.string(), status: pixelJobStatusSchema }).parse(JSON.parse(first));
+    return { ...started, exited, stop: () => stopProcessTree(child, mark) };
   } finally {
     closeSync(logFd);
     if (anchorsDir) await rm(anchorsDir, { recursive: true, force: true });

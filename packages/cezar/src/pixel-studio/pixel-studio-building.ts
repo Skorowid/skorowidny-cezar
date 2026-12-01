@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -33,10 +33,11 @@ import {
   readJob,
   resolveJobFile,
   safeUploadPath,
-  startJob,
+  startJobTracked,
   styleExplicitInput,
   uploadsDir,
   type PixelForgeInstall,
+  type TrackedJob,
 } from './pixel-studio.ts';
 
 /**
@@ -168,7 +169,11 @@ async function writeMeta(dir: string, meta: Meta): Promise<void> {
 /** Paint tiles with the current status of their jobs (a missing job reads as failed). */
 async function withJobStatus(projectRoot: string, paint: PixelBuildingPaint | undefined): Promise<PixelBuildingPaint | undefined> {
   if (!paint) return undefined;
+  const queued = paintQueues.has(resolve(projectRoot));
   const tiles = await Promise.all(paint.tiles.map(async (t) => {
+    if (t.error) return { ...t, status: 'failed' as const };
+    // a tile the queue never started: still waiting, or the queue is gone (cezar restarted)
+    if (!t.jobId) return { ...t, status: queued ? ('pending' as const) : ('cancelled' as const) };
     try {
       return { ...t, status: (await readJob(join(jobsDir(projectRoot), t.jobId))).status };
     } catch {
@@ -223,8 +228,8 @@ export async function resolveBuildingFile(projectRoot: string, name: string, rel
   const dirPath = buildingDir(projectRoot, name);
   if (!existsSync(dirPath)) throw new PixelStudioRefusal(`unknown building ${name}`, 404);
   const dir = await realpath(dirPath);
-  const root = await realpath(buildingsDir(projectRoot));
-  if (!dir.startsWith(root + sep)) throw new PixelStudioRefusal('building outside the buildings directory', 400);
+  // the building must really be <project>/assets/buildings/<name>: a symlinked root or building is not served (review #1)
+  if (dir !== join(await realpath(projectRoot), 'assets', 'buildings', name)) throw new PixelStudioRefusal('building outside the buildings directory', 400);
   if (!rel || rel.includes('\0') || isAbsolute(rel)) throw new PixelStudioRefusal('invalid path', 400);
   let path: string;
   try {
@@ -240,17 +245,69 @@ export async function resolveBuildingFile(projectRoot: string, name: string, rel
 
 // ---- one run per project ------------------------------------------------------------------------
 
-const running = new Set<string>();
+/** Project → what holds its building slot (a step, or a paint queue until its last worker exits; review #2). */
+const running = new Map<string, string>();
+const paintQueues = new Map<string, Promise<void>>();
 
-async function exclusive<T>(projectRoot: string, run: () => Promise<T>): Promise<T> {
+function acquire(projectRoot: string, what: string): () => void {
   const key = resolve(projectRoot);
-  if (running.has(key)) throw new PixelStudioRefusal('a building run is already in progress for this project; try again when it finishes', 409);
-  running.add(key);
+  const holder = running.get(key);
+  if (holder) throw new PixelStudioRefusal(`a building run is already in progress for this project (${holder}); try again when it finishes`, 409);
+  running.set(key, what);
+  return () => running.delete(key);
+}
+
+async function exclusive<T>(projectRoot: string, what: string, run: () => Promise<T>): Promise<T> {
+  const release = acquire(projectRoot, what);
   try {
     return await run();
   } finally {
-    running.delete(key);
+    release();
   }
+}
+
+/** Resolves when the project's paint queue (if any) has finished; for tests and shutdown. */
+export function paintQueueIdle(projectRoot: string): Promise<void> {
+  return paintQueues.get(resolve(projectRoot)) ?? Promise.resolve();
+}
+
+/** Refuse a symlink at any of `paths` (lstat; absent is fine), so a write never follows one (review #1). */
+async function assertNoSymlink(projectRoot: string, ...paths: string[]): Promise<void> {
+  for (const path of paths) {
+    try {
+      if ((await lstat(path)).isSymbolicLink()) throw new PixelStudioRefusal(`symlink in a building path: ${path.slice(resolve(projectRoot).length + 1)}`, 400);
+    } catch (err) {
+      if (err instanceof PixelStudioRefusal) throw err;
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+  }
+}
+
+/**
+ * The building directory for writing: `assets`, `assets/buildings` and `<name>` are real directories (no symlink) and
+ * resolve to `<real project>/assets/buildings/<name>`; returns that real path (review #1).
+ */
+export async function writableBuildingDir(projectRoot: string, name: string): Promise<string> {
+  buildingDir(projectRoot, name);
+  const levels = [join(projectRoot, 'assets'), buildingsDir(projectRoot), join(buildingsDir(projectRoot), name)];
+  for (const level of levels) {
+    await assertNoSymlink(projectRoot, level);
+    await mkdir(level).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
+  }
+  const real = await realpath(levels[2]!);
+  if (real !== join(await realpath(projectRoot), 'assets', 'buildings', name)) throw new PixelStudioRefusal('building directory outside the project', 400);
+  return real;
+}
+
+/** The upload directory for tile writes, under the same rules (the tiles are written by Python). */
+async function writableUploadsDir(projectRoot: string): Promise<string> {
+  for (const level of [join(projectRoot, 'assets'), uploadsDir(projectRoot)]) {
+    await assertNoSymlink(projectRoot, level);
+    await mkdir(level).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
+  }
+  const real = await realpath(uploadsDir(projectRoot));
+  if (real !== join(await realpath(projectRoot), 'assets', 'pixel-uploads')) throw new PixelStudioRefusal('upload directory outside the project', 400);
+  return real;
 }
 
 // ---- steps --------------------------------------------------------------------------------------
@@ -309,8 +366,8 @@ function stepOk(step: PixelBuildingStep, result: Record<string, unknown>): boole
  * verdict (roof not visible, export QA failed), not an error: its JSON is kept with `ok: false`.
  */
 async function runStep(install: PixelForgeInstall, projectRoot: string, name: string, step: PixelBuildingStep, spec: string, args: string[], input: Record<string, unknown>, timeoutMs: number): Promise<{ meta: Meta; dir: string }> {
-  const dir = buildingDir(projectRoot, name);
-  await mkdir(dir, { recursive: true });
+  const dir = await writableBuildingDir(projectRoot, name);
+  await assertNoSymlink(projectRoot, join(dir, step), join(dir, 'building.json'));
   const tmp = await mkdtemp(join(dir, `.${step}-`));
   const out = join(tmp, 'out');
   try {
@@ -350,7 +407,7 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
 
 export async function runBuildingGuide(install: PixelForgeInstall, projectRoot: string, raw: PixelBuildingGuideInput): Promise<PixelBuildingStepResult> {
   const input = pixelBuildingGuideInputSchema.parse(raw);
-  return exclusive(projectRoot, async () => {
+  return exclusive(projectRoot, 'guide', async () => {
     const spec = await buildingSpecArg(install, projectRoot, input.spec);
     const args: string[] = [];
     if (input.part) args.push('--part', input.part);
@@ -365,7 +422,7 @@ export async function runBuildingGuide(install: PixelForgeInstall, projectRoot: 
 }
 
 export async function runBuildingFaces(install: PixelForgeInstall, projectRoot: string, input: PixelBuildingFacesInput): Promise<PixelBuildingStepResult> {
-  return exclusive(projectRoot, async () => {
+  return exclusive(projectRoot, 'faces', async () => {
     const spec = await buildingSpecArg(install, projectRoot, input.spec);
     const args: string[] = [];
     if (input.part) args.push('--part', input.part);
@@ -377,18 +434,22 @@ export async function runBuildingFaces(install: PixelForgeInstall, projectRoot: 
 
 export async function runBuildingExport(install: PixelForgeInstall, projectRoot: string, raw: PixelBuildingExportInput): Promise<PixelBuildingStepResult> {
   const input = pixelBuildingExportInputSchema.parse(raw);
-  return exclusive(projectRoot, async () => {
+  return exclusive(projectRoot, 'export', async () => {
     const spec = await buildingSpecArg(install, projectRoot, input.spec);
     const facades = await Promise.all(input.facades.map((r) => imageArg(projectRoot, r)));
     const args = ['--facade', facades.join(',')];
     if (input.id) args.push('--id', input.id);
     if (input.whole) args.push('--whole', input.whole);
-    const dir = buildingDir(projectRoot, input.building);
-    let painted: { faces?: string; reference?: string } = {};
+    const dir = await writableBuildingDir(projectRoot, input.building);
+    let painted: { faces?: string; reference?: string; referenceMask?: string } = {};
     if (input.usePainted && existsSync(join(dir, 'building.json'))) painted = await composePaint(install, projectRoot, input.building);
     if (painted.faces) args.push('--faces', painted.faces);
     if (painted.reference) args.push('--reference', painted.reference);
-    const { meta } = await runStep(install, projectRoot, input.building, 'export', spec, args, { ...input, painted: Object.keys(painted) }, BUILDING_EXPORT_MS);
+    // PS-19 painted gate on production masks (review #4): the user's mask, else the one the reference was painted in
+    const paintMask = input.paintMask ? await imageArg(projectRoot, input.paintMask) : painted.referenceMask;
+    if (paintMask) args.push('--paint-mask', paintMask);
+    if (input.facesMask) args.push('--faces-mask', await imageArg(projectRoot, input.facesMask));
+    const { meta } = await runStep(install, projectRoot, input.building, 'export', spec, args, { ...input, painted: Object.keys(painted).filter((k) => k !== 'referenceMask') }, BUILDING_EXPORT_MS);
     return meta.steps.export!;
   });
 }
@@ -397,8 +458,10 @@ export async function runBuildingExport(install: PixelForgeInstall, projectRoot:
 
 /**
  * Python run by the cockpit with the PixelForge venv (PIL + numpy): `tiles` cuts the paint regions of a faces sheet
- * (per face, paint-mask) or of the export's reference image (guide-coloured pixels) into ≤ 256 px tiles + masks
- * in the upload directory; `compose` pastes finished edit results back inside their masks.
+ * (per face) or of the export's reference image into ≤ 256 px tiles + masks in the upload directory, always inside
+ * the PRODUCTION paint mask PixelForge wrote (faces `paint-mask.png`, export `<id>.paint-mask.png`) — never a mask
+ * rebuilt from guide colours, which an approved facade may contain (review #3); `compose` pastes finished edit
+ * results back inside their masks.
  */
 export const BUILDING_WORKER = [
   'import sys, json, math',
@@ -410,15 +473,13 @@ export const BUILDING_WORKER = [
   'def white(p): return np.array(Image.open(p).convert("RGBA"))[..., :3].max(axis=2) >= 128',
   'if mode == "tiles":',
   '    base = rgba(arg["base"])',
+  '    paint = np.array(Image.open(arg["paintMask"]).convert("L")) >= 128',
+  '    if paint.shape != base.shape[:2]:',
+  '        sys.exit("paint mask %dx%d does not match the image %dx%d" % (paint.shape[1], paint.shape[0], base.shape[1], base.shape[0]))',
   '    if arg["target"] == "faces":',
-  '        paint = np.array(Image.open(arg["paintMask"]).convert("L")) >= 128',
   '        faces = json.load(open(arg["facesJson"]))["faces"]',
   '        regions = [(f["id"], f.get("kind", ""), f["rect"]) for f in faces if not arg.get("only") or f["id"] in arg["only"]]',
   '    else:',
-  '        from pixelforge.building.guide import GUIDE_COLORS',
-  '        cols = {int(c.lstrip("#"), 16) for n, c in GUIDE_COLORS.items() if n != "void"}',
-  '        key = (base[..., 0].astype(np.int64) << 16) | (base[..., 1].astype(np.int64) << 8) | base[..., 2]',
-  '        paint = np.isin(key, list(cols)) & (base[..., 3] > 0)',
   '        ys, xs = np.nonzero(paint)',
   '        regions = [("roof", "reference", [int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)])] if len(xs) else []',
   '    out, n, tiles = arg["outDir"], arg["max"], []',
@@ -481,16 +542,33 @@ export function paintPrompt(kind: string, extra?: string): string {
   return extra?.trim() ? `${base} ${extra.trim()}` : base;
 }
 
+/** How long one paint tile's worker may run (Codex edit + processing) before the queue stops it and moves on. */
+export const PAINT_JOB_MAX_MS = 20 * 60_000;
+
+export interface PaintOptions {
+  /** Starts one job and tracks its worker; tests inject a stand-in. */
+  start?: (input: Parameters<typeof startJobTracked>[2] & Record<string, unknown>) => Promise<TrackedJob>;
+  jobMaxMs?: number;
+}
+
 /**
- * Start one Codex `edit` job per paint tile (style profile `style`, default brinkrunners-city-v0) through the
- * ordinary job machinery: tiles and masks become uploads, each job lands in the Library. Replaces an earlier
- * paint of the same target.
+ * Paint a target with one Codex `edit` job per tile (style profile, default brinkrunners-city-v0) through the
+ * ordinary job machinery: tiles and masks become uploads, each job lands in the Library. The jobs run ONE AT A TIME:
+ * the request answers once the tiles are queued; a background queue starts the next job only after the previous
+ * worker exited (or was stopped after `PAINT_JOB_MAX_MS`), and holds the project's building slot until the last one
+ * ends, so no other building run or paint overlaps it (review #2). Replaces an earlier paint of the same target.
  */
-export async function paintBuilding(install: PixelForgeInstall, projectRoot: string, input: PixelBuildingPaintInput, style: PixelStyle): Promise<PixelBuilding> {
-  return exclusive(projectRoot, async () => {
-    const dir = buildingDir(projectRoot, input.building);
-    if (!existsSync(join(dir, 'building.json'))) throw new PixelStudioRefusal(`unknown building ${input.building}`, 404);
-    const meta = await readMeta(dir, input.building);
+export async function paintBuilding(install: PixelForgeInstall, projectRoot: string, input: PixelBuildingPaintInput, style: PixelStyle, opts: PaintOptions = {}): Promise<PixelBuilding> {
+  const release = acquire(projectRoot, `painting ${input.building}`);
+  let meta: Meta;
+  let dir: string;
+  let tiles: z.infer<typeof tilesSchema>;
+  try {
+    const path = buildingDir(projectRoot, input.building);
+    if (!existsSync(join(path, 'building.json'))) throw new PixelStudioRefusal(`unknown building ${input.building}`, 404);
+    dir = await writableBuildingDir(projectRoot, input.building);
+    await assertNoSymlink(projectRoot, join(dir, 'building.json'), join(dir, 'paint'), join(dir, 'paint', 'reference-base.png'), join(dir, 'paint', 'reference-mask.png'));
+    meta = await readMeta(dir, input.building);
     const target = input.target;
     let arg: Record<string, unknown>;
     if (target === 'faces') {
@@ -499,48 +577,88 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
     } else {
       const id = meta.steps.export?.result.id;
       if (typeof id !== 'string' || !existsSync(join(dir, 'export', `${id}.reference.png`))) throw new PixelStudioRefusal('run the export step first (its reference image is what gets painted)', 409);
-      await mkdir(join(dir, 'paint'), { recursive: true });
+      // the production mask PixelForge's export wrote; without it there is nothing safe to paint in (review #3)
+      if (!existsSync(join(dir, 'export', `${id}.paint-mask.png`))) {
+        throw new PixelStudioRefusal(`this PixelForge export wrote no production paint mask (${id}.paint-mask.png); update PixelForge (pixel-studio PS-13) — the cockpit never rebuilds the mask from guide colours`, 409);
+      }
+      await mkdir(join(dir, 'paint')).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
       await cp(join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
-      arg = { target, base: join(dir, 'paint', 'reference-base.png') };
+      await cp(join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
+      arg = { target, base: join(dir, 'paint', 'reference-base.png'), paintMask: join(dir, 'paint', 'reference-mask.png') };
     }
-    await mkdir(uploadsDir(projectRoot), { recursive: true });
+    const uploads = await writableUploadsDir(projectRoot);
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
     const prefix = `b${stamp}${Math.random().toString(36).slice(2, 6)}`;
-    const parsed = tilesSchema.safeParse(await worker(install, projectRoot, 'tiles', { ...arg, outDir: uploadsDir(projectRoot), max: PAINT_TILE_MAX, prefix }));
+    const parsed = tilesSchema.safeParse(await worker(install, projectRoot, 'tiles', { ...arg, outDir: uploads, max: PAINT_TILE_MAX, prefix }));
     if (!parsed.success) throw new PixelStudioRefusal('PixelForge building tiles answered an unexpected shape', 409);
     if (parsed.data.length === 0) throw new PixelStudioRefusal('nothing to paint: no paint pixels in the chosen faces', 409);
-    const paint: PixelBuildingPaint = { target, style: style.id, at: new Date().toISOString(), tiles: [] };
-    try {
-      for (const tile of parsed.data) {
-        const raw = { tool: 'edit', source: `upload:${tile.source}`, mask: tile.mask, instruction: paintPrompt(tile.kind, input.instruction), style: style.id, backend: 'codex' };
-        const job = styleExplicitInput(createPixelJobInputSchema.parse(raw), raw, style);
-        const started = await startJob(install, projectRoot, job);
-        paint.tiles.push({ ...tile, jobId: started.jobId, status: started.status });
-      }
-    } finally {
-      // the jobs that did start are recorded even when a later one failed
-      if (paint.tiles.length) {
-        meta.paint[target] = paint;
-        await writeMeta(dir, meta);
-      }
-    }
-    return toBuilding(projectRoot, meta);
+    tiles = parsed.data;
+    meta.paint[target] = { target, style: style.id, at: new Date().toISOString(), tiles: tiles.map((t) => ({ ...t, status: 'pending' as const })) };
+    await writeMeta(dir, meta);
+  } catch (err) {
+    release();
+    throw err;
+  }
+  const key = resolve(projectRoot);
+  const queue = runPaintQueue(install, projectRoot, dir, input, style, opts).finally(() => {
+    paintQueues.delete(key);
+    release();
   });
+  paintQueues.set(key, queue);
+  return toBuilding(projectRoot, meta);
+}
+
+async function runPaintQueue(install: PixelForgeInstall, projectRoot: string, dir: string, input: PixelBuildingPaintInput, style: PixelStyle, opts: PaintOptions): Promise<void> {
+  const start = opts.start ?? ((job: Parameters<typeof startJobTracked>[2]) => startJobTracked(install, projectRoot, job));
+  const maxMs = opts.jobMaxMs ?? PAINT_JOB_MAX_MS;
+  const update = async (i: number, patch: Partial<PixelBuildingPaint['tiles'][number]>) => {
+    const meta = await readMeta(dir, input.building);
+    const tile = meta.paint[input.target]?.tiles[i];
+    if (!tile) return;
+    Object.assign(tile, patch);
+    await writeMeta(dir, meta);
+  };
+  const tiles = (await readMeta(dir, input.building)).paint[input.target]?.tiles ?? [];
+  for (const [i, tile] of tiles.entries()) {
+    let job: TrackedJob;
+    try {
+      const raw = { tool: 'edit', source: `upload:${tile.source}`, mask: tile.mask, instruction: paintPrompt(tile.kind, input.instruction), style: style.id, backend: 'codex' };
+      job = await start(styleExplicitInput(createPixelJobInputSchema.parse(raw), raw, style));
+    } catch (err) {
+      await update(i, { status: 'failed', error: (err as Error).message.slice(0, 300) }).catch(() => {});
+      continue;
+    }
+    await update(i, { jobId: job.jobId, status: job.status }).catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const late = await Promise.race([
+      job.exited.then(() => false),
+      new Promise<boolean>((r) => { timer = setTimeout(() => r(true), maxMs); }),
+    ]);
+    clearTimeout(timer);
+    if (late) {
+      await job.stop();
+      await update(i, { error: `stopped after ${Math.round(maxMs / 60_000)} min` }).catch(() => {});
+    }
+  }
 }
 
 /**
  * Compose the finished paint jobs into `painted/faces/` (a faces directory with the painted sheet) and
- * `painted/reference.png`. Tiles whose job is not done are left as guide; returns the paths for building-export.
+ * `painted/reference.png`. Tiles whose job is not done are left as guide; returns the paths for building-export,
+ * with the production mask the reference was painted in.
  */
-async function composePaint(install: PixelForgeInstall, projectRoot: string, name: string): Promise<{ faces?: string; reference?: string }> {
-  const dir = buildingDir(projectRoot, name);
+async function composePaint(install: PixelForgeInstall, projectRoot: string, name: string): Promise<{ faces?: string; reference?: string; referenceMask?: string }> {
+  const dir = await writableBuildingDir(projectRoot, name);
+  const painted = join(dir, 'painted');
+  await assertNoSymlink(projectRoot, join(dir, 'building.json'), painted, join(painted, 'faces'), join(painted, 'reference.png'));
   const meta = await readMeta(dir, name);
-  const out: { faces?: string; reference?: string } = {};
+  const out: { faces?: string; reference?: string; referenceMask?: string } = {};
   for (const target of ['faces', 'reference'] as const) {
     const paint = meta.paint[target];
     if (!paint) continue;
     const tiles: Array<Record<string, unknown>> = [];
     for (const t of paint.tiles) {
+      if (!t.jobId || t.error) continue;
       try {
         if ((await readJob(join(jobsDir(projectRoot), t.jobId))).status !== 'done') continue;
         tiles.push({ jobId: t.jobId, rect: t.rect, image: (await resolveJobFile(projectRoot, t.jobId, 'out/edited.png')).path, mask: await safeUploadPath(projectRoot, t.mask) });
@@ -550,8 +668,7 @@ async function composePaint(install: PixelForgeInstall, projectRoot: string, nam
     }
     paint.composed = 0;
     if (!tiles.length) continue;
-    const painted = join(dir, 'painted');
-    await mkdir(painted, { recursive: true });
+    await mkdir(painted).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
     let base: string;
     let file: string;
     if (target === 'faces') {
@@ -567,7 +684,13 @@ async function composePaint(install: PixelForgeInstall, projectRoot: string, nam
     }
     const result = z.object({ composed: z.number() }).passthrough().parse(await worker(install, projectRoot, 'compose', { base, tiles, out: file }));
     paint.composed = result.composed;
-    if (result.composed > 0) out[target] = target === 'faces' ? join(painted, 'faces') : file;
+    if (result.composed > 0) {
+      if (target === 'faces') out.faces = join(painted, 'faces');
+      else {
+        out.reference = file;
+        out.referenceMask = join(dir, 'paint', 'reference-mask.png');
+      }
+    }
   }
   await writeMeta(dir, meta);
   return out;

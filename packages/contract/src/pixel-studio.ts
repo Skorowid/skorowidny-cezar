@@ -446,6 +446,10 @@ export const pixelBuildingExportInputSchema = z.object({
   whole: z.string().max(200).regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/).refine((p) => !p.split('/').includes('..'), 'no ..').optional(),
   /** Use the composed Codex paint (`painted/faces`, `painted/reference.png`) when there is one. */
   usePainted: z.boolean().default(true),
+  /** PS-19 production paint mask of the reference (`--paint-mask`); default: the mask the reference was painted in. */
+  paintMask: fileRef.optional(),
+  /** PS-19 production paint mask of the faces sheet (`--faces-mask`); default: PixelForge's `<faces>/paint-mask.png`. */
+  facesMask: fileRef.optional(),
 }).strict();
 export type PixelBuildingExportInput = z.input<typeof pixelBuildingExportInputSchema>;
 
@@ -487,8 +491,12 @@ export const pixelBuildingPaintTileSchema = z.object({
   /** Upload names of the tile image and its mask (the edit job's source and mask). */
   source: z.string(),
   mask: z.string(),
-  jobId: z.string(),
-  status: pixelJobStatusSchema.optional(),
+  /** Absent until the queue starts the tile's job (one worker per project at a time). */
+  jobId: z.string().optional(),
+  /** The job's status; `pending` = waiting in the queue, `cancelled` = the queue ended (restart) before it started. */
+  status: z.union([pixelJobStatusSchema, z.enum(['pending', 'cancelled'])]).optional(),
+  /** Why the tile failed when its job did not say (start refused, stopped after the time limit). */
+  error: z.string().optional(),
 });
 export const pixelBuildingPaintSchema = z.object({
   target: z.enum(['faces', 'reference']),

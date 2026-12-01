@@ -114,6 +114,8 @@ export function Building3dForm({ jobs, onTool, onStarted }: { jobs: PixelJob[]; 
   const [exportId, setExportId] = useState('')
   const [whole, setWhole] = useState('')
   const [usePainted, setUsePainted] = useState(true)
+  const [paintMask, setPaintMask] = useState('')
+  const [facesMask, setFacesMask] = useState('')
   const building = usePixelBuilding(name)
   const current = building.data ?? null
   const faceIds = facesOf(current)
@@ -156,7 +158,7 @@ export function Building3dForm({ jobs, onTool, onStarted }: { jobs: PixelJob[]; 
     onError,
   })
   const exportRun = useMutation({
-    mutationFn: () => runPixelBuildingExport({ building: name, spec, facades: facades.filter(Boolean), ...(exportId ? { id: exportId } : {}), ...(whole ? { whole } : {}), usePainted }),
+    mutationFn: () => runPixelBuildingExport({ building: name, spec, facades: facades.filter(Boolean), ...(exportId ? { id: exportId } : {}), ...(whole ? { whole } : {}), usePainted, ...(paintMask ? { paintMask } : {}), ...(facesMask ? { facesMask } : {}) }),
     onSuccess: (r) => { toast(r.ok ? 'Exported: QA §4.3 ok' : 'Exported with QA problems', { tone: r.ok ? undefined : 'danger' }); refresh() },
     onError,
   })
@@ -301,6 +303,13 @@ export function Building3dForm({ jobs, onTool, onStarted }: { jobs: PixelJob[]; 
             Use finished paint jobs
           </label>
         </div>
+        <details className="text-xs">
+          <summary>PS-19 production paint masks (optional; default: the mask the reference was painted in, and the faces sheet's own)</summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <ImagePick label="Reference paint mask" value={paintMask} onChange={setPaintMask} jobs={jobs} />
+            <ImagePick label="Faces paint mask" value={facesMask} onChange={setFacesMask} jobs={jobs} />
+          </div>
+        </details>
         <Button type="button" className="w-fit" disabled={busy || !spec || !facades.some(Boolean)} onClick={() => exportRun.mutate()}>Export</Button>
         {exported && (
           <div className="flex flex-col gap-2">
@@ -341,10 +350,10 @@ function PaintTiles({ title, paint, onOpen }: { title: string; paint: Parameters
     <details className="text-xs" open={p.running > 0}>
       <summary>{title}: {p.done}/{p.total} done{p.failed ? `, ${p.failed} failed` : ''}{p.running ? `, ${p.running} running` : ''}{paint.composed !== undefined ? ` · ${paint.composed} composed in the last export` : ''} · style {paint.style}</summary>
       <ul className="mt-1 flex flex-wrap gap-2">
-        {paint.tiles.map((t) => (
-          <li key={t.jobId} className="flex flex-col items-start gap-0.5">
-            {t.status === 'done' && <img src={pixelJobFileUrl(t.jobId, 'out/edited.png')} alt={`${t.face} painted`} className="h-16 rounded-sm" style={{ imageRendering: 'pixelated', background: CHECKER }} />}
-            <Button type="button" variant="ghost" size="xs" onClick={() => onOpen(t.jobId)}>{t.face} · {t.status ?? '?'} · {t.jobId}</Button>
+        {paint.tiles.map((t, i) => (
+          <li key={t.jobId ?? `tile-${i}`} className="flex flex-col items-start gap-0.5">
+            {t.status === 'done' && t.jobId && <img src={pixelJobFileUrl(t.jobId, 'out/edited.png')} alt={`${t.face} painted`} className="h-16 rounded-sm" style={{ imageRendering: 'pixelated', background: CHECKER }} />}
+            <Button type="button" variant="ghost" size="xs" disabled={!t.jobId} title={t.error} onClick={() => t.jobId && onOpen(t.jobId)}>{t.face} · {t.status ?? '?'}{t.jobId ? ` · ${t.jobId}` : ''}{t.error ? ` · ${t.error}` : ''}</Button>
           </li>
         ))}
       </ul>

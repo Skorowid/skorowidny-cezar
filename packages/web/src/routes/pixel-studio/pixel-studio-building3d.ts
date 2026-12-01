@@ -182,7 +182,7 @@ export interface PaintProgress { total: number; done: number; failed: number; ru
 export function paintProgress(paint: PixelBuildingPaint | undefined): PaintProgress {
   const tiles = paint?.tiles ?? []
   const done = tiles.filter((t) => t.status === 'done').length
-  const failed = tiles.filter((t) => t.status === 'failed').length
+  const failed = tiles.filter((t) => t.status === 'failed' || t.status === 'cancelled').length
   return { total: tiles.length, done, failed, running: tiles.length - done - failed }
 }
 

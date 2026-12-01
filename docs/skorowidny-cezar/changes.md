@@ -1,5 +1,17 @@
 # skorowidny-cezar changes
 
+## 2026-12-01 — Pixel Studio building3d: Codex review fixes (PS-13 #1-#4)
+
+- #1: building writes never follow a symlink: `writableBuildingDir` refuses a symlinked `assets`, `assets/buildings`,
+  `<name>` and written children (`paint/`, `painted/`, step dirs, `building.json`, upload dir) and checks the real path
+  is `<real project>/assets/buildings/<name>`; the file route serves only that real directory.
+- #2: paint jobs run one at a time: a background queue starts the next `edit` job only after the previous worker
+  exited (`startJobTracked`), stops one after 20 min, and holds the project's building slot until the last ends.
+- #3: the reference is painted only inside the export's production paint mask `<id>.paint-mask.png` (PixelForge
+  PS-13 `7da2eec`), never a mask rebuilt from guide colours; tested with a facade containing a guide colour.
+- #4: export forwards PS-19 `--paint-mask` (the mask the reference was painted in, or `paintMask`) and `--faces-mask`
+  (`facesMask`); MCP `building_export` gains `paint_mask_path` / `faces_mask_path`.
+
 ## 2026-12-01 — Pixel Studio: "Budynek 3D -> sciany" (PS-13, D-250, technology C)
 
 - New Generate tool and API (`/pixel-studio/buildings/{specs,guide,faces,export,paint}`, `buildings/:building[/file]`):

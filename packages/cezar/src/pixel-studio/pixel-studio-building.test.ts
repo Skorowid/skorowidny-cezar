@@ -4,16 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBuildingPaintInputSchema, pixelBuilding3dSchema, type PixelStyle } from '@open-mercato/cezar-contract';
-import { jobsDir, uploadsDir, type PixelForgeInstall } from './pixel-studio.ts';
+import { jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
 import {
   BUILDING_WORKER,
   PAINT_TILE_MAX,
   buildingDir,
+  buildingsDir,
   buildingSpecArg,
   listBuildingSpecs,
   listBuildings,
   paintBuilding,
   paintPrompt,
+  paintQueueIdle,
   readBuilding,
   relativize,
   resolveBuildingFile,
@@ -175,9 +177,12 @@ describe('building3d server module', () => {
       { face: 't0-side-w', kind: 'side-w', rect: [0, 112, 112, 76], source: 'bt-t0-side-w-0.png', mask: 'bt-t0-side-w-0-mask.png' },
     ]));
     const painted = await paintBuilding(install, repo, { building: 'twb', target: 'faces', faces: ['t0-roof', 't0-side-w'], instruction: 'red brick' }, style);
-    expect(painted.paint.faces?.tiles.map((t) => [t.face, t.jobId, t.status])).toEqual([['t0-roof', 'e1', 'queued'], ['t0-side-w', 'e2', 'queued']]);
+    // answered at once with the tiles queued; the queue starts the jobs one after another
+    expect(painted.paint.faces?.tiles.map((t) => [t.face, t.status])).toEqual([['t0-roof', 'pending'], ['t0-side-w', 'pending']]);
+    await paintQueueIdle(repo);
+    expect((await readBuilding(repo, 'twb')).paint.faces?.tiles.map((t) => [t.face, t.jobId, t.status])).toEqual([['t0-roof', 'e1', 'queued'], ['t0-side-w', 'e2', 'queued']]);
     const tilesArg = JSON.parse(readFileSync(join(forge, 'tiles-arg.json'), 'utf8'));
-    expect(tilesArg).toMatchObject({ target: 'faces', base: join(buildingDir(repo, 'twb'), 'faces', 'faces.png'), only: ['t0-roof', 't0-side-w'], max: PAINT_TILE_MAX, outDir: uploadsDir(repo) });
+    expect(tilesArg).toMatchObject({ target: 'faces', base: join(buildingDir(repo, 'twb'), 'faces', 'faces.png'), paintMask: join(buildingDir(repo, 'twb'), 'faces', 'paint-mask.png'), only: ['t0-roof', 't0-side-w'], max: PAINT_TILE_MAX, outDir: uploadsDir(repo) });
     const created = JSON.parse(readFileSync(join(forge, 'create-1.json'), 'utf8'));
     expect(created).toMatchObject({ tool: 'edit', source: join(uploadsDir(repo), 'bt-t0-roof-0.png'), mask: join(uploadsDir(repo), 'bt-t0-roof-0-mask.png'), style: 'brinkrunners-city-v0', backend: 'codex' });
     expect(created.instruction).toMatch(/roof deck.*red brick$/);
@@ -214,9 +219,104 @@ describe('building3d server module', () => {
     const exported = await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
     expect(exported.ok).toBe(false);
     writeFileSync(join(buildingDir(repo, 'twb'), 'export', 'TW-B.reference.png'), 'PNG');
+    // review #3: no production mask from PixelForge -> refused, never rebuilt from guide colours
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/no production paint mask \(TW-B\.paint-mask\.png\).*never rebuilds/) });
+    writeFileSync(join(buildingDir(repo, 'twb'), 'export', 'TW-B.paint-mask.png'), 'MASK');
     writeFileSync(join(forge, 'tiles.out'), '[]');
     await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/nothing to paint/) });
-    expect(JSON.parse(readFileSync(join(forge, 'tiles-arg.json'), 'utf8'))).toMatchObject({ target: 'reference', base: join(buildingDir(repo, 'twb'), 'paint', 'reference-base.png') });
+    const dir = buildingDir(repo, 'twb');
+    expect(JSON.parse(readFileSync(join(forge, 'tiles-arg.json'), 'utf8'))).toEqual({ target: 'reference', base: join(dir, 'paint', 'reference-base.png'), paintMask: join(dir, 'paint', 'reference-mask.png'), outDir: uploadsDir(repo), max: PAINT_TILE_MAX, prefix: expect.any(String) });
+    expect(readFileSync(join(dir, 'paint', 'reference-mask.png'), 'utf8')).toBe('MASK');
+    // a refused paint frees the project slot
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).resolves.toBeTruthy();
+
+    // painted reference: export passes it with its production mask (PS-19 --paint-mask); explicit masks win
+    writeFileSync(join(uploadsDir(repo), 'r-0.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'r-0-mask.png'), 'PNG');
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify([{ face: 'roof', kind: 'reference', rect: [0, 0, 10, 10], source: 'r-0.png', mask: 'r-0-mask.png' }]));
+    await paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style);
+    await paintQueueIdle(repo);
+    const job = join(jobsDir(repo), 'e1');
+    writeFileSync(join(job, 'job.json'), readFileSync(join(job, 'job.json'), 'utf8').replace('"queued"', '"done"'));
+    writeFileSync(join(job, 'out', 'edited.png'), 'PNG');
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    expect(args('building-export').slice(-4)).toEqual(['--reference', join(dir, 'painted', 'reference.png'), '--paint-mask', join(dir, 'paint', 'reference-mask.png')]);
+    writeFileSync(join(uploadsDir(repo), 'own-mask.png'), 'PNG');
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'], paintMask: 'upload:own-mask.png', facesMask: 'upload:own-mask.png' });
+    expect(args('building-export').slice(-6)).toEqual(['--reference', join(dir, 'painted', 'reference.png'), '--paint-mask', join(uploadsDir(repo), 'own-mask.png'), '--faces-mask', join(uploadsDir(repo), 'own-mask.png')]);
+    await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'], paintMask: 'upload:spec.json' })).rejects.toMatchObject({ status: 400 });
+  }, 20_000);
+
+  // review #2: paint workers run one at a time and hold the project slot until the last one ends
+  it('runs paint jobs one at a time, holding the building slot until the last worker exits; stops one that runs too long', async () => {
+    answer('building-faces', { faces: ['a', 'b', 'c'], roof_visible: { pass: true } });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    for (const n of ['a', 'b', 'c']) { writeFileSync(join(uploadsDir(repo), `${n}.png`), 'PNG'); writeFileSync(join(uploadsDir(repo), `${n}-m.png`), 'PNG'); }
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify(['a', 'b', 'c'].map((n) => ({ face: n, kind: 'side-w', rect: [0, 0, 4, 4], source: `${n}.png`, mask: `${n}-m.png` }))));
+    const log: string[] = [];
+    const finish: Array<() => void> = [];
+    let stops = 0;
+    const start = async (input: Record<string, unknown>): Promise<TrackedJob> => {
+      const name = String(input.source).replace(/^upload:/, '').replace('.png', '');
+      log.push(`start ${name}`);
+      // c never exits by itself: the time limit stops it
+      const exited = new Promise<void>((done) => { if (name !== 'c') finish.push(() => { log.push(`exit ${name}`); done(); }); });
+      return { jobId: `j-${name}`, status: 'queued', exited, stop: async () => { stops += 1; log.push(`stop ${name}`); return true; } };
+    };
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start, jobMaxMs: 300 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(log).toEqual(['start a']);
+    // overlapping requests are refused while the queue holds the slot
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/painting twb/) });
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start })).rejects.toMatchObject({ status: 409 });
+    expect((await readBuilding(repo, 'twb')).paint.faces?.tiles.map((t) => t.status)).toEqual(['failed', 'pending', 'pending']);
+    finish.shift()!();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(log).toEqual(['start a', 'exit a', 'start b']);
+    finish.shift()!();
+    await paintQueueIdle(repo);
+    expect(log).toEqual(['start a', 'exit a', 'start b', 'exit b', 'start c', 'stop c']);
+    expect(stops).toBe(1);
+    const tiles = (await readBuilding(repo, 'twb')).paint.faces!.tiles;
+    expect(tiles.map((t) => t.jobId)).toEqual(['j-a', 'j-b', 'j-c']);
+    expect(tiles[2]).toMatchObject({ status: 'failed', error: 'stopped after 0 min' });
+    // the slot is free again
+    answer('building-guide', { qa: { pass: true } });
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).resolves.toBeTruthy();
+    // a start that is refused marks that tile failed and the queue goes on
+    let n = 0;
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start: async () => { n += 1; if (n === 1) throw new Error('worker refused'); return { jobId: `k${n}`, status: 'queued', exited: Promise.resolve(), stop: async () => true }; } });
+    await paintQueueIdle(repo);
+    expect((await readBuilding(repo, 'twb')).paint.faces!.tiles.map((t) => [t.jobId ?? null, t.error ?? null])).toEqual([[null, 'worker refused'], ['k2', null], ['k3', null]]);
+  }, 20_000);
+
+  // review #1: no write follows a symlink out of the project
+  it('refuses symlinked buildings, building roots and paint directories; outside files stay unchanged', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(join(outside, 'guide'), { recursive: true });
+    writeFileSync(join(outside, 'guide', 'keep.txt'), 'KEEP');
+    writeFileSync(join(outside, 'building.json'), 'OUTSIDE');
+    answer('building-guide', { qa: { pass: true } });
+    mkdirSync(buildingsDir(repo), { recursive: true });
+    symlinkSync(outside, join(buildingsDir(repo), 'evil'));
+    await expect(runBuildingGuide(install, repo, { building: 'evil', spec: 'tw-b' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink/) });
+    await expect(resolveBuildingFile(repo, 'evil', 'building.json')).rejects.toMatchObject({ status: 400 });
+    // the whole buildings root as a symlink
+    const repo2 = join(base, 'repo2');
+    mkdirSync(join(repo2, 'assets'), { recursive: true });
+    symlinkSync(outside, buildingsDir(repo2));
+    await expect(runBuildingGuide(install, repo2, { building: 'guide', spec: 'tw-b' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink/) });
+    // a symlinked paint directory inside a real building
+    await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' });
+    answer('building-export', { id: 'TW-B', ok: true, qa: { ok: true } });
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    writeFileSync(join(buildingDir(repo, 'twb'), 'export', 'TW-B.reference.png'), 'PNG');
+    writeFileSync(join(buildingDir(repo, 'twb'), 'export', 'TW-B.paint-mask.png'), 'PNG');
+    symlinkSync(outside, join(buildingDir(repo, 'twb'), 'paint'));
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink in a building path: assets\/buildings\/twb\/paint/) });
+    expect(readFileSync(join(outside, 'guide', 'keep.txt'), 'utf8')).toBe('KEEP');
+    expect(readFileSync(join(outside, 'building.json'), 'utf8')).toBe('OUTSIDE');
+    expect(readdirSync(outside).sort()).toEqual(['building.json', 'guide']);
   });
 
   it('says what each face is in the paint prompt', () => {
@@ -302,24 +402,73 @@ describe.skipIf(!hasPil || !hasBuilding)('current PixelForge building pipeline',
       expect((doc as { sources?: Array<{ path: string }> }).sources?.map((x) => x.path)).toEqual(['assets/pixel-uploads/lower.png', 'assets/pixel-uploads/crown.png', 'T-1.reference.png']);
       expect(doc.tiers.length).toBeGreaterThanOrEqual(1);
 
-      // real tiles of the faces sheet, an "edit" for each (flat colour), composed by the export
+      // paint through the real tiling (PixelForge venv) with a stand-in for the Codex job: each "edit" is a flat colour
       const dir = buildingDir(repo, 't1');
-      const tiles = JSON.parse(execFileSync(realPython, ['-I', '-c', BUILDING_WORKER, realPkg!, 'tiles', JSON.stringify({ target: 'faces', base: join(dir, 'faces', 'faces.png'), paintMask: join(dir, 'faces', 'paint-mask.png'), facesJson: join(dir, 'faces', 'faces.json'), only: null, outDir: uploadsDir(repo), max: 256, prefix: 'real' })]).toString()) as Array<{ face: string; kind: string; rect: [number, number, number, number]; source: string; mask: string }>;
-      expect(tiles.length).toBeGreaterThan(0);
-      const meta = JSON.parse(readFileSync(join(dir, 'building.json'), 'utf8'));
-      meta.paint = { faces: { target: 'faces', style: 'brinkrunners-city-v0', at: '', tiles: tiles.map((t, i) => ({ ...t, jobId: `j${i}`, status: 'done' })) } };
-      writeFileSync(join(dir, 'building.json'), JSON.stringify(meta));
-      tiles.forEach((t, i) => {
-        const job = join(jobsDir(repo), `j${i}`);
+      let jobs = 0;
+      const fakeEdit = (rgb: string) => async (input: Record<string, unknown>): Promise<TrackedJob> => {
+        const id = `j${(jobs += 1)}`;
+        const job = join(jobsDir(repo), id);
         mkdirSync(join(job, 'out'), { recursive: true });
-        writeFileSync(join(job, 'job.json'), JSON.stringify({ schema: 'pixelforge.job/1', id: `j${i}`, tool: 'edit', backend: 'codex', status: 'done', created: '', updated: '' }));
-        png(join(job, 'out', 'edited.png'), `img = np.zeros((${t.rect[3]}, ${t.rect[2]}, 4), np.uint8); img[...] = (120, 90, 70, 255)`);
-      });
+        writeFileSync(join(job, 'job.json'), JSON.stringify({ schema: 'pixelforge.job/1', id, tool: 'edit', backend: 'codex', status: 'done', created: '', updated: '' }));
+        execFileSync(realPython, ['-c', `import sys, numpy as np; from PIL import Image; a = np.array(Image.open(sys.argv[1]).convert("RGBA")); a[...] = (${rgb}, 255); Image.fromarray(a).save(sys.argv[2])`, join(uploadsDir(repo), String(input.source).replace(/^upload:/, '')), join(job, 'out', 'edited.png')]);
+        return { jobId: id, status: 'done', exited: Promise.resolve(), stop: async () => true };
+      };
+      await paintBuilding(install, repo, { building: 't1', target: 'faces' }, style, { start: fakeEdit('120, 90, 70') });
+      await paintQueueIdle(repo);
+      const faceTiles = (await readBuilding(repo, 't1')).paint.faces!.tiles;
+      expect(faceTiles.length).toBeGreaterThan(0);
+      expect(faceTiles.every((t) => t.rect[2] <= 256 && t.rect[3] <= 256 && t.status === 'done')).toBe(true);
       const painted = await runBuildingExport(install, repo, { building: 't1', spec: 'upload:spec.json', facades: ['upload:lower.png', 'upload:crown.png'], id: 'T-1' });
       expect(painted.input).toMatchObject({ painted: ['faces'] });
       expect(painted.result).toMatchObject({ id: 'T-1', contract_errors: [] });
-      expect((await readBuilding(repo, 't1')).paint.faces?.composed).toBe(tiles.length);
+      expect((await readBuilding(repo, 't1')).paint.faces?.composed).toBe(faceTiles.length);
       expect(existsSync(join(dir, 'painted', 'faces', 'faces.json'))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  // Codex review #3: an approved facade that contains a guide colour is never painted over
+  it('paints the reference only inside the production mask, also when the facade contains a guide colour', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'cez-pixel-realref-'));
+    try {
+      const repo = join(base, 'repo');
+      const install: PixelForgeInstall = { home: base, pkg: realPkg!, launcher: '', python: realPython };
+      mkdirSync(uploadsDir(repo), { recursive: true });
+      writeFileSync(join(uploadsDir(repo), 'spec.json'), JSON.stringify({ id: 'T-1', mode: 'tower', width_px: 160, depth_px: 128, storey_px: 64, tiers: [{ height_px: 120, part: 'lower' }, { height_px: 60, part: 'crown' }], parapet: { height_px: 8, width_px: 6 }, roof_equipment: [], canopies: [], crown: null, spire: null }));
+      const gc = execFileSync(realPython, ['-I', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from pixelforge.building.guide import GUIDE_COLORS as G; c = G["roof_deck"].lstrip("#"); print(",".join(str(int(c[i:i + 2], 16)) for i in (0, 2, 4)))', realPkg!]).toString().trim();
+      png(join(uploadsDir(repo), 'lower.png'), 'img = np.zeros((120, 160, 4), np.uint8); img[...] = (60, 70, 80, 255)');
+      // the crown facade: a 30x10 block of approved pixels in the roof-deck GUIDE colour
+      png(join(uploadsDir(repo), 'crown.png'), `img = np.zeros((60, 160, 4), np.uint8); img[...] = (90, 60, 50, 255); img[20:30, 40:70, :3] = (${gc})`);
+      await runBuildingFaces(install, repo, { building: 't1', spec: 'upload:spec.json' });
+      const first = await runBuildingExport(install, repo, { building: 't1', spec: 'upload:spec.json', facades: ['upload:lower.png', 'upload:crown.png'], id: 'T-1' });
+      expect(first.files).toContain('T-1.paint-mask.png');
+      const dir = buildingDir(repo, 't1');
+      const count = (file: string, cond: string) => Number(execFileSync(realPython, ['-c', `import sys, numpy as np; from PIL import Image; a = np.array(Image.open(sys.argv[1]).convert("RGBA")); m = np.array(Image.open(sys.argv[2]).convert("L")) > 0; g = np.all(a[..., :3] == (${gc}), axis=2) & (a[..., 3] > 0); print(int((${cond}).sum()))`, file, join(dir, 'export', 'T-1.paint-mask.png')]).toString().trim());
+      const facadeInGuideColour = count(join(dir, 'export', 'T-1.reference.png'), 'g & ~m');
+      expect(facadeInGuideColour).toBeGreaterThanOrEqual(300);
+      let jobs = 0;
+      await paintBuilding(install, repo, { building: 't1', target: 'reference' }, style, {
+        start: async (input: Record<string, unknown>): Promise<TrackedJob> => {
+          const id = `r${(jobs += 1)}`;
+          const job = join(jobsDir(repo), id);
+          mkdirSync(join(job, 'out'), { recursive: true });
+          writeFileSync(join(job, 'job.json'), JSON.stringify({ schema: 'pixelforge.job/1', id, tool: 'edit', backend: 'codex', status: 'done', created: '', updated: '' }));
+          // a careless "edit" that repaints the WHOLE tile: only its mask may reach the reference
+          execFileSync(realPython, ['-c', 'import sys, numpy as np; from PIL import Image; a = np.array(Image.open(sys.argv[1]).convert("RGBA")); a[...] = (200, 30, 30, 255); Image.fromarray(a).save(sys.argv[2])', join(uploadsDir(repo), String(input.source).replace(/^upload:/, '')), join(job, 'out', 'edited.png')]);
+          return { jobId: id, status: 'done', exited: Promise.resolve(), stop: async () => true };
+        },
+      });
+      await paintQueueIdle(repo);
+      expect(readFileSync(join(dir, 'paint', 'reference-mask.png'))).toEqual(readFileSync(join(dir, 'export', 'T-1.paint-mask.png')));
+      const second = await runBuildingExport(install, repo, { building: 't1', spec: 'upload:spec.json', facades: ['upload:lower.png', 'upload:crown.png'], id: 'T-1' });
+      expect(second.input).toMatchObject({ painted: ['reference'] });
+      expect((second.result.qa as { painted_gate?: { masks?: { reference?: string } } }).painted_gate?.masks?.reference).toBe(join(dir, 'paint', 'reference-mask.png'));
+      // the facade's guide-coloured pixels survived; the masked area was painted
+      const paintedRef = join(dir, 'painted', 'reference.png');
+      expect(count(paintedRef, 'g & ~m')).toBe(facadeInGuideColour);
+      expect(count(paintedRef, 'm & np.all(a[..., :3] == (200, 30, 30), axis=2)')).toBeGreaterThan(0);
+      expect(count(paintedRef, '~m & np.all(a[..., :3] == (200, 30, 30), axis=2)')).toBe(0);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

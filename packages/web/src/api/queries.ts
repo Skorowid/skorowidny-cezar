@@ -2801,7 +2801,7 @@ export function usePixelBuilding(name: string) {
     enabled: name.length > 0,
     retry: false,
     refetchInterval: (query) =>
-      [query.state.data?.paint.faces, query.state.data?.paint.reference].some((p) => p?.tiles.some((t) => t.status !== 'done' && t.status !== 'failed')) ? 5_000 : false,
+      [query.state.data?.paint.faces, query.state.data?.paint.reference].some((p) => p?.tiles.some((t) => t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled')) ? 5_000 : false,
   })
 }
 

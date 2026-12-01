@@ -78,9 +78,11 @@ describe('QA badges', () => {
 
 describe('helpers', () => {
   it('counts paint progress, lists parts, faces and a default name', () => {
-    const tile = (status: 'done' | 'failed' | 'queued') => ({ face: 'f', kind: 'roof', rect: [0, 0, 1, 1] as [number, number, number, number], source: 's', mask: 'm', jobId: 'j', status })
+    const tile = (status: 'done' | 'failed' | 'queued' | 'pending' | 'cancelled') => ({ face: 'f', kind: 'roof', rect: [0, 0, 1, 1] as [number, number, number, number], source: 's', mask: 'm', jobId: 'j', status })
     expect(paintProgress(undefined)).toEqual({ total: 0, done: 0, failed: 0, running: 0 })
     expect(paintProgress({ target: 'faces', style: 's', at: '', tiles: [tile('done'), tile('failed'), tile('queued')] })).toEqual({ total: 3, done: 1, failed: 1, running: 1 })
+    // pending tiles wait in the one-at-a-time queue; cancelled ones (the queue is gone) are over
+    expect(paintProgress({ target: 'faces', style: 's', at: '', tiles: [tile('pending'), tile('cancelled')] })).toEqual({ total: 2, done: 0, failed: 1, running: 1 })
     expect(specParts({ name: 'tw-sky', id: 'TW-SKY', width_px: 384, parts: {}, tiers: [{ part: 'podium', height_px: 321 }, { part: 'shaft (proposal)', storeys: 4 }, {}] }))
       .toEqual([{ value: 'podium', label: 'podium' }, { value: '1', label: 'shaft (proposal)' }, { value: '2', label: 'tier 2' }])
     expect(defaultBuildingName('tw-b')).toBe('tw-b')
