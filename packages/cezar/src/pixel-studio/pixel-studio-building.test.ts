@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBuildingPaintInputSchema, pixelBuilding3dSchema, type PixelStyle } from '@open-mercato/cezar-contract';
 import { execTree, jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
@@ -613,6 +613,78 @@ describe('building3d server module', () => {
     };
     await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'], id: 'TW-B' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
     expect(readFileSync(join(outside, 'TW-B.json'), 'utf8')).toBe('OUTSIDE');
+  });
+
+  describe('R4-1: the step temporary directory is created and removed only inside the building', () => {
+    const TMP = /\/\.guide-[^/]{6}$/;
+    const swapToOutside = (outside: string, then?: (tmpName: string) => void) => (to: string) => {
+      if (!TMP.test(to)) return;
+      const dir = dirname(to);
+      mkdirSync(join(outside, basename(to)), { recursive: true });
+      writeFileSync(join(outside, basename(to), 'keep.txt'), 'OUTSIDE');
+      renameSync(dir, `${dir}-moved`);
+      symlinkSync(outside, dir);
+      then?.(basename(to));
+    };
+
+    it('(a) leaves an outside directory of the same name alone when the building is swapped before the finally cleanup', async () => {
+      answer('building-guide', { spec: 'TW-B', qa: { pass: true }, files: [] });
+      const outside = join(base, 'outside');
+      mkdirSync(outside);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      buildingFsHooks.beforeDestCheck = swapToOutside(outside);
+      await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' }).catch(() => {});
+      expect(readdirSync(outside).length).toBe(1);
+      expect(readFileSync(join(outside, readdirSync(outside)[0]!, 'keep.txt'), 'utf8')).toBe('OUTSIDE');
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not removed/));
+      warn.mockRestore();
+    });
+
+    it('(b) leaves an outside directory of the same name alone when the building is swapped before the deferred cleanup', async () => {
+      const stubborn = stubbornStop(0);
+      vi.mocked(execTree).mockImplementationOnce(() => Promise.reject(Object.assign(new Error('python timed out after 1 ms'), { stdout: '', stderr: '', stopped: false, stop: stubborn.stop })));
+      const outside = join(base, 'outside');
+      mkdirSync(outside);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let swapped = false;
+      await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409 });
+      buildingFsHooks.beforeDestCheck = (to) => { if (!swapped && TMP.test(to)) { swapped = true; swapToOutside(outside)(to); } };
+      stubborn.confirm();
+      await tick();
+      expect(swapped).toBe(true);
+      expect(readFileSync(join(outside, readdirSync(outside)[0]!, 'keep.txt'), 'utf8')).toBe('OUTSIDE');
+      warn.mockRestore();
+    });
+
+    it('skips the removal when the path is no longer the directory that was created', async () => {
+      answer('building-guide', { spec: 'TW-B', qa: { pass: true }, files: [] });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let kept = '';
+      buildingFsHooks.beforeDestCheck = (to) => {
+        if (!TMP.test(to)) return;
+        renameSync(to, `${to}-orig`);
+        mkdirSync(to);
+        writeFileSync(join(to, 'keep.txt'), 'OTHER');
+        kept = to;
+      };
+      await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' });
+      expect(readFileSync(join(kept, 'keep.txt'), 'utf8')).toBe('OTHER');
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not removed/));
+      warn.mockRestore();
+    });
+
+    it('refuses mkdtemp when the building directory is swapped first; nothing is created outside', async () => {
+      const outside = join(base, 'outside');
+      mkdirSync(outside);
+      const dir = join(repo, 'assets', 'buildings', 'twb');
+      buildingFsHooks.beforeDestCheck = (to) => {
+        if (!/\/\.guide-$/.test(to)) return;
+        renameSync(dir, `${dir}-moved`);
+        symlinkSync(outside, dir);
+      };
+      await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+      expect(readdirSync(outside)).toEqual([]);
+    });
   });
 
   it('says what each face is in the paint prompt', () => {

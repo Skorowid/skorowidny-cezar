@@ -209,12 +209,18 @@ adds no building rules of its own.
   again afterwards and on mismatch the cockpit fails (400 "a building path leaves the building directory"), removing
   the file only when its path still is the written inode and still inside the building. The same parent check runs
   before the tiles worker (upload directory), the compose worker (output path) and a step's temporary output.
-- **Round 4 (R3-1, R3-3): check before every mutation.** Every path-based mutation of this module (the destination
-  `rm`/`open` in the copy helper, `mkdir` and old-faces removal in the tree copy, the `building.json` temporary write and
-  `rename`, the export contract JSON rewrite, the `<step>/` removal and `rename`, the `paint/` and `painted/` `mkdir`)
-  first runs `assertParentConfined`: the `realpath` of the destination's parent must lie inside the building
-  directory's real path, else the call fails with 400 "a building path leaves the building directory" and that
-  mutation is not performed. A destination removal is therefore never preceded by an unchecked parent.
+- **Round 4/5 (R3-1, R3-3, R4-1): which mutations are checked.** `assertParentConfined` (the `realpath` of the
+  destination's parent must lie inside the building directory's real path, else 400 "a building path leaves the
+  building directory" and the mutation is not performed) runs immediately before: the destination `rm`/`open` in the
+  copy helper, `mkdir` and old-faces removal in the tree copy, the `building.json` temporary write and `rename`, the
+  export contract JSON rewrite, the `<step>/` removal and `rename`, the `paint/` and `painted/` `mkdir`, the face-sheet
+  output removal, and (round 5) the `mkdtemp` of a step's temporary directory.
+- **Round 5 (R4-1): temporary-directory cleanup.** Both recursive removals of a step's temporary directory (the
+  `finally` path and the deferred removal once a surviving worker's stop is confirmed, which keeps the R2-3 rule)
+  run the same parent check immediately before, and additionally compare the path with what `mkdtemp` created
+  (remembered real path, and dev/ino, not a symlink). If the check fails or the directory is no longer the created
+  one, nothing is removed and a warning is logged; a vanished directory is ignored. The check and the removal
+  are still two separate steps (see below).
 - **What is checked, and when**: only the state of the path at the instant of each check. The source copy additionally
   opens with `O_NOFOLLOW` (final component only) and reads from the handle.
 - **What is NOT guaranteed (race not eliminated)**: a concurrent same-user local process can still win the race
@@ -222,14 +228,16 @@ adds no building rules of its own.
   check passes it); (b) an intermediate directory of a source path swapped after its check (`O_NOFOLLOW` covers only
   the last component); (c) the Python workers' own path-based writes (tiles, compose) have no post-check at all;
   (d) the post-write re-check can only report a write that landed outside, it cannot undo it, and the cockpit removes
-  a file only when it still is the written inode inside the building. Node's path-based APIs cannot close this; it
+  a file only when it still is the written inode inside the building (the copy helper's own cleanup). Node's path-based APIs cannot close this; it
   needs directory-handle APIs (`openat`) that Node does not offer. Defence is limited to the threat model of a local
   process that is not racing the cockpit.
-- **Open items**: the cleanup `rm` of a step's temporary directory (`finally`, and the deferred removal after a
-  surviving worker stops) and the `mkdtemp` of that directory are path-based without a fresh check.
+- **Open items**: none known beyond the race above; closing it needs `openat`-style handle APIs (redesign, not done).
 - Tests (seams `buildingFsHooks`): source swapped after lstat; destination parent swapped before the check; parent
   swapped after the write; R3-1 parent swapped after the source check with an outside file that must survive; R3-3
   building directory swapped before the metadata write; export output directory swapped before the contract rewrite.
+  Round 5 (R4-1): building directory swapped before the finally cleanup, and before the deferred cleanup (the outside
+  directory of the same name survives); temporary directory replaced by another one (removal skipped); `mkdtemp`
+  with a swapped building directory (refused, nothing created outside).
 
 ## Decision T-006 (technical)
 

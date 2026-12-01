@@ -498,14 +498,44 @@ function stepOk(step: PixelBuildingStep, result: Record<string, unknown>): boole
 }
 
 /**
+ * Make a step's temporary directory: the parent check runs immediately before `mkdtemp`, then the directory's real path
+ * and dev/ino are remembered so the later recursive removal can prove it removes the directory it created (round 5, R4-1).
+ */
+async function makeStepTmp(dir: string, step: string): Promise<{ path: string; real: string; dev: number; ino: number }> {
+  const prefix = join(dir, `.${step}-`);
+  await guardMutation(dir, prefix);
+  const path = await mkdtemp(prefix);
+  const st = await lstat(path);
+  return { path, real: await realpath(path), dev: st.dev, ino: st.ino };
+}
+
+/**
+ * Recursively remove a step's temporary directory only when the parent is still inside the building and the path is
+ * still the created directory (same real path, dev and ino); otherwise skip with a warning and remove nothing.
+ * The check-then-use window of a concurrent same-user process is not closed (Node has no openat).
+ */
+async function removeStepTmp(dir: string, tmp: { path: string; real: string; dev: number; ino: number }): Promise<void> {
+  try {
+    await guardMutation(dir, tmp.path);
+    const st = await lstat(tmp.path);
+    if (st.isSymbolicLink() || st.dev !== tmp.dev || st.ino !== tmp.ino || (await realpath(tmp.path)) !== tmp.real) throw new Error('is no longer the directory that was created');
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 'ENOENT') return;
+    console.warn(`[pixel-studio] temporary step directory ${tmp.path} not removed: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  await rm(tmp.path, { recursive: true, force: true });
+}
+
+/**
  * Run one jobcli building command into a fresh directory and swap it in as `<building>/<step>/`. Exit 1 is a QA
  * verdict (roof not visible, export QA failed), not an error: its JSON is kept with `ok: false`.
  */
 async function runStep(install: PixelForgeInstall, projectRoot: string, name: string, step: PixelBuildingStep, spec: string, args: string[], input: Record<string, unknown>, timeoutMs: number): Promise<{ meta: Meta; dir: string }> {
   const dir = await writableBuildingDir(projectRoot, name);
   await assertNoSymlink(projectRoot, join(dir, step), join(dir, 'building.json'));
-  const tmp = await mkdtemp(join(dir, `.${step}-`));
-  const out = join(tmp, 'out');
+  const tmp = await makeStepTmp(dir, step);
+  const out = join(tmp.path, 'out');
   let keepTmp = false;
   try {
     await assertParentConfined(dir, out);
@@ -521,7 +551,7 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
         if (surviving) {
           // the worker may still write there: the temporary output goes only once a stop is confirmed (round 3, R2-3)
           keepTmp = true;
-          void surviving.stopped.then(() => rm(tmp, { recursive: true, force: true })).catch(() => {});
+          void surviving.stopped.then(() => removeStepTmp(dir, tmp)).catch(() => {});
           throw surviving;
         }
         throw new PixelStudioRefusal(message, 409);
@@ -551,7 +581,7 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
     await writeMeta(dir, meta);
     return { meta, dir };
   } finally {
-    if (!keepTmp) await rm(tmp, { recursive: true, force: true });
+    if (!keepTmp) await removeStepTmp(dir, tmp);
   }
 }
 
