@@ -1,6 +1,6 @@
 # Pixel Studio — PixelForge pixel-art tools in cezar
 
-Author: Skorowid · Version 0.4 · 2026-11-30 · Status: model3d ("Model 3D -> klatki") implemented on branch `feat/pixel-studio-model3d` (on top of `feat/pixel-studio-styles`), not deployed (0.3: style profiles, 0.2: all tools)
+Author: Skorowid · Version 0.5 · 2026-12-01 · Status: "Budynek 3D -> sciany" (PS-13, D-250) implemented on branch `feat/pixel-studio-building3d`, awaiting review, not deployed (0.4: model3d, 0.3: style profiles, 0.2: all tools)
 
 Requirements: repo `Skorowid/PixelArt_Skorowid_Games` — `docs/BRD.md` BR-04, `docs/frd/FRD-010-cezar-pixel-studio.md`, decisions D-003, D-008, D-020, D-021, T-003, T-006.
 
@@ -37,6 +37,13 @@ The shared, unchanged-behaviour writer for `mcp.local.json` (Meshy and Pixel Stu
 | `GET …/styles/:styleId/references/:name` | a style reference PNG, only when `(styleId, name)` is in the current listing and its realpath is inside `<pkg>/styles/` (else 404/400), `nosniff`, sandbox CSP |
 | `GET …/model3d/templates` | `{templates[{id, kind, name?, anchors[], poses[]}], errors}` from `jobcli --json model3d templates` (cached 15 s); never fails, like styles |
 | `POST …/model3d/fit` `{template, style?, anchors}` | fit preview without a job: `jobcli --json model3d fit … --out <tmp>` → `{fit, mesh}` (`fit.json`, `mesh.json` `pixelforge.mesh/1`); temp dir removed; one fit at a time per project (409 while one runs); local machine only (409 hosted) |
+| `GET …/buildings/specs` | bundled massing specs `{specs[{name, id, mode?, width_px, depth_px?, storey_px?, tiers[{part?, height_px?, storeys?}], parts, doc?}], errors}` read from `<pkg>/pixelforge/building/specs/*.json`; never fails |
+| `GET …/buildings`, `GET …/buildings/:building` | work directories `assets/buildings/<name>/building.json`: last guide/faces/export answer per step and the paint jobs with their current status |
+| `POST …/buildings/guide` `{building, spec, part?, facade?, yaw, depthPx?, mode?, compare?}` | `jobcli --json building-guide` into `<name>/guide/` (guide, labels, lines, composite/paint-mask with a facade, compare); `ok` = roof visible (exit 1 is a QA verdict, not an error); yaw only without a facade |
+| `POST …/buildings/faces` `{building, spec, part?, facade?}` | `building-faces` into `<name>/faces/` (faces.png, labels, paint-mask, `masks/<face>.png`, faces.json); drops a stale face paint |
+| `POST …/buildings/export` `{building, spec, facades[], id?, whole?, usePainted}` | `building-export` into `<name>/export/` (`<id>.json` brinkrunners.building3d/0.1, `<id>.png` atlas, reference, render, qa); finished paint jobs are composed first and passed as `--faces`/`--reference`; `sources[].path` rewritten project-relative; `ok` = QA §4.3 ok and no contract errors |
+| `POST …/buildings/paint` `{building, target: faces\|reference, style, faces?, instruction?}` | one Codex `edit` job per face tile (≤ 256 px, PixelForge's edit limit; tiles and masks are uploads) with the style profile (default `brinkrunners-city-v0`); 201 with the building |
+| `GET …/buildings/:building/file?path=` | PNG/JSON inside the building directory only (realpath check), `nosniff`, sandbox CSP |
 | `GET …/gpu-queue`, `POST …/gpu-queue/sync` | sync = `git pull --rebase --autostash`, `git add gpu-queue`, commit, push — only that folder |
 
 Writes and process starts need the local-machine capability (hosted cockpit: 409), like Meshy. The styles listing and
@@ -125,6 +132,42 @@ Pixel Studio panel. The PixelForge side is the contract `PixelArt_Skorowid_Games
   `rest` pose); `qa.paintover` is `{frames: {<frame>: row}, rejected, painted, accepted}` (a list of rows is read too);
   `qa.part_drift[].max_px` may be null (shown as —); the size limit is `qa.size_limit` (default 0.05).
 
+## Budynek 3D -> sciany (PS-13, owner decision D-250, technology C)
+
+So agents and the owner on PC and VM run the same building pipeline: PixelForge PS-10 `building-guide` and PS-12
+`building-faces` / `building-export` (`brinkrunners.building3d/0.1`, PC contract DRAFT), contract docs in the PixelForge
+repo (`docs/building-guide.md`, `docs/building-faces.md`, `docs/plan-render3d-c.md`). cezar runs the CLI verbatim and
+adds no building rules of its own.
+
+- **Server** (`packages/cezar/src/pixel-studio/pixel-studio-building.ts`): one work directory per building,
+  `assets/buildings/<name>/{guide,faces,export,paint,painted}` + `building.json` (`cezar.pixel-building/1`). Each step
+  runs `jobcli --json building-* <spec> <tmp>/out …` through `execTree` (process-tree stop on timeout: guide/faces
+  120 s, export 300 s), then swaps the new directory in. One building run per project at a time (409). Specs: a listed
+  bundled name or an uploaded JSON (`upload:<name>.json`); images: uploads or Library job files (PNG/JPEG/WebP, no
+  commas — jobcli joins lists with commas).
+- **Paint** (technical decision): PixelForge's `edit` tool takes images up to 256 px, so `paint` cuts every face with
+  paint pixels (faces: `paint-mask.png` ∩ face rect; reference: the guide-coloured pixels of the export's
+  `<id>.reference.png`) into ≤ 256 px tiles, writes tile + mask as uploads and starts one ordinary `edit` job per tile
+  (`startJob`, style profile, per-kind instruction + the user's words). Jobs land in the Library like any other. The
+  next export composes finished tiles inside their masks (`painted/faces/` = the faces directory with the painted
+  sheet; `painted/reference.png`) and passes them as `--faces` / `--reference`; PixelForge sets `provenance: approved`
+  when both are painted. Tiling and composing run in a small Python snippet with the PixelForge venv (PIL + numpy).
+- **Web** (`pixel-studio-building3d-form.tsx`, `pixel-studio-building3d.ts`, `pixel-studio-building3d-viewer.tsx`):
+  Generate → Tool "Budynek 3D -> sciany": spec (bundled or JSON upload), building name, part; 1. guide (facade,
+  yaw, depth, mode; images + roof-visible QA); 2. faces (sheet, face checkboxes, paint style, extra instruction,
+  "Paint N faces (Codex)", job list with status); 3. export (approved parts bottom → top, id, `static_check.whole`,
+  use painted) → QA badges (roof visible, seams = QA (c)/(d), texel density = 1 texel per view px with depth × 7/8,
+  contract §4.3, provenance), three.js preview of the export (tier boxes + cards textured from the atlas, nearest
+  sampling, alpha test, orbit, rotate) and "Paint roof in the reference (Codex)".
+- **MCP**: the tools live in PixelForge's own MCP server (`pixelforge/mcp_server.py`), which is exactly what the
+  private `pixelforge` MCP entry starts, so cezar needs no change for agents: `building_guide`, `building_faces`,
+  `building_export` (PixelForge PS-13, `Skorowid/pixel-studio` branch `feat/ps-13-mcp-building`; arguments and default
+  `assets/buildings/<name>/<step>` layout in its `docs/building-faces.md` § MCP). Agents get them once that branch is
+  merged and synced into `PixelArt_Skorowid_Games/tools/pixelforge` on the machine.
+- **Known limit**: the export validates a painted faces sheet against its own fitted massing; paint the faces of the
+  whole building (no part) whose tier heights equal the approved parts, else PixelForge refuses ("faces sheet does not
+  match the massing") and the cockpit shows that message.
+
 ## Decision T-006 (technical)
 
 Jobs started by agents in a run worktree also land in the project's main library: the MCP entry sets
@@ -162,6 +205,14 @@ the Codex generator.
   template list and a real fit of the sedan example heroes from uploads); `pixel-studio-api.test.ts` (templates, fit, job checks, anchors file, GIF);
   `packages/web/src/routes/pixel-studio/pixel-studio-model3d.test.ts` (click → pixel, payload, camera, mesh buffers,
   poses, QA parsing) and `pixel-studio-model3d-form.test.tsx` (form flow, poses, fit, heroes, Library panel).
+- building3d (PS-13): `packages/cezar/src/pixel-studio/pixel-studio-building.test.ts` (contract, spec listing, spec
+  argument, path rewriting, every CLI flag, exit 1 kept as QA, exit 2 → 409, one run per project, file guard incl.
+  symlinks, paint → edit jobs → compose → `--faces`, stale paint dropped; real Python tiling ≤ 256 px + compose inside
+  masks; with `PIXELFORGE_TEST_PKG` = a checkout with `pixelforge/building/export3d.py`, the real guide → faces →
+  tiles → compose → export of a synthetic two-part tower); `pixel-studio-api.test.ts` (routes, validation, file
+  headers, traversal, unknown style, hosted 409); `packages/web/src/routes/pixel-studio/pixel-studio-building3d.test.ts`
+  (quads and §2 orientation, UVs, bounds, texel density, QA badges, helpers) and `pixel-studio-building3d-form.test.tsx`
+  (guide → faces → paint → export payloads, yaw off with a facade, badges, links, no-spec message).
 - Nav/settings expectation lists updated (`nav-items.test.ts`, `app-shell.test.tsx`, `settings.test.tsx`).
 
 ## All PixelForge tools (D-021)

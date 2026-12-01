@@ -97,6 +97,10 @@ export const TOOL_LABEL: Record<PixelJob['tool'], string> = {
   model3d: 'Model 3D -> klatki',
 }
 
+/** Generate tools: every job tool plus "Budynek 3D -> sciany" (PS-13), which runs steps rather than one job. */
+export type GenTool = PixelJob['tool'] | 'building3d'
+export const GEN_TOOL_LABEL: Record<GenTool, string> = { ...TOOL_LABEL, building3d: 'Budynek 3D -> sciany' }
+
 export const DIRECTIONS8 = ['south', 'south-west', 'west', 'north-west', 'north', 'north-east', 'east', 'south-east'] as const
 
 export function isBusy(job: Pick<PixelJob, 'status'>): boolean {
@@ -127,7 +131,7 @@ export const PALETTES = ['endesga-32', 'resurrect-64', 'sweetie-16', 'pico-8', '
 // ---- PixelForge style profiles (`jobcli styles list`) ----------------------------------------------
 
 /** Key of `style.tools` for a form tool: PixelForge tool names, `image` (scene), `image:map`, `image:object`. */
-export function styleToolKey(tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): string {
+export function styleToolKey(tool: GenTool, kind?: 'scene' | 'map' | 'object'): string {
   return tool === 'image' && kind && kind !== 'scene' ? `image:${kind}` : tool
 }
 
@@ -151,7 +155,7 @@ const positiveInt = (v: unknown): number | undefined => (typeof v === 'number' &
  * `defaults`): only fields the form has; other keys (processing, pitch, downscale, …) are ignored.
  * Numbers are the style's own values: the form shows one outside its range read-only (`128 (style)`).
  */
-export function styleFormDefaults(style: PixelStyle, tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): StyleFormDefaults {
+export function styleFormDefaults(style: PixelStyle, tool: GenTool, kind?: 'scene' | 'map' | 'object'): StyleFormDefaults {
   const own = style.tools[styleToolKey(tool, kind)]?.defaults ?? {}
   /** The tool's value when the form can show it, else the style-wide one. */
   const pick = <T,>(key: string, read: (v: unknown) => T | undefined): T | undefined => read(own[key]) ?? read(style.defaults[key])
@@ -186,7 +190,7 @@ export function styledPayload<T extends object>(input: T, styleId: string, edite
 }
 
 /** Reference images a style attaches for a tool, with their roles (names served by the references route). */
-export function styleReferences(style: PixelStyle, tool: PixelJob['tool'], kind?: 'scene' | 'map' | 'object'): Array<{ name: string; role: string; description?: string }> {
+export function styleReferences(style: PixelStyle, tool: GenTool, kind?: 'scene' | 'map' | 'object'): Array<{ name: string; role: string; description?: string }> {
   const names = style.tools[styleToolKey(tool, kind)]?.references ?? []
   return names.map((name) => {
     const ref = style.references.find((r) => r.name === name)

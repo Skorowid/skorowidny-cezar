@@ -1,0 +1,327 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBuildingPaintInputSchema, pixelBuilding3dSchema, type PixelStyle } from '@open-mercato/cezar-contract';
+import { jobsDir, uploadsDir, type PixelForgeInstall } from './pixel-studio.ts';
+import {
+  BUILDING_WORKER,
+  PAINT_TILE_MAX,
+  buildingDir,
+  buildingSpecArg,
+  listBuildingSpecs,
+  listBuildings,
+  paintBuilding,
+  paintPrompt,
+  readBuilding,
+  relativize,
+  resolveBuildingFile,
+  runBuildingExport,
+  runBuildingFaces,
+  runBuildingGuide,
+} from './pixel-studio-building.ts';
+
+// Pixel Studio "Budynek 3D -> sciany" (PS-13, D-250; docs/skorowidny-cezar/pixel-studio.md). Author: Skorowid.
+
+const style: PixelStyle = { id: 'brinkrunners-city-v0', name: 'City', defaults: {}, references: [], tools: {} };
+
+describe('building3d contract', () => {
+  it('validates guide, export and paint requests', () => {
+    expect(pixelBuildingGuideInputSchema.parse({ building: 'tw-b', spec: 'tw-b' })).toMatchObject({ yaw: 0 });
+    expect(pixelBuildingGuideInputSchema.safeParse({ building: 'x', spec: 'upload:spec.json', facade: 'upload:f.png', part: 'crown', depthPx: 128, mode: 'tower', compare: ['job1/out/a.png'] }).success).toBe(true);
+    for (const bad of [
+      { building: '../x', spec: 'tw-b' }, { building: 'specs', spec: 'tw-b' }, { building: 'x', spec: '/etc/passwd' },
+      { building: 'x', spec: 'upload:spec.png' }, { building: 'x', spec: 'tw-b', depthPx: 100 }, { building: 'x', spec: 'tw-b', yaw: 90 },
+      { building: 'x', spec: 'tw-b', facade: '/abs.png' }, { building: 'x', spec: 'tw-b', facade: 'upload:f.png', yaw: 8 }, { building: 'x', spec: 'tw-b', mode: 'huge' }, { building: 'x', spec: 'tw-b', extra: 1 },
+    ]) expect(pixelBuildingGuideInputSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    expect(pixelBuildingExportInputSchema.parse({ building: 'x', spec: 'tw-b', facades: ['upload:a.png'] }).usePainted).toBe(true);
+    expect(pixelBuildingExportInputSchema.safeParse({ building: 'x', spec: 'tw-b', facades: [] }).success).toBe(false);
+    expect(pixelBuildingExportInputSchema.safeParse({ building: 'x', spec: 'tw-b', facades: ['upload:a.png'], whole: '../x.png' }).success).toBe(false);
+    expect(pixelBuildingPaintInputSchema.parse({ building: 'x', target: 'faces' }).style).toBe('brinkrunners-city-v0');
+    expect(pixelBuildingPaintInputSchema.safeParse({ building: 'x', target: 'roof' }).success).toBe(false);
+  });
+});
+
+describe('building3d server module', () => {
+  let base: string;
+  let repo: string;
+  let forge: string;
+  let install: PixelForgeInstall;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'cez-pixel-building-'));
+    repo = join(base, 'repo');
+    forge = join(base, 'forge');
+    mkdirSync(uploadsDir(repo), { recursive: true });
+    mkdirSync(join(forge, 'pixelforge', 'building', 'specs'), { recursive: true });
+    writeFileSync(join(forge, 'pixelforge', 'building', 'specs', 'tw-b.json'), JSON.stringify({ id: 'TW-B', mode: 'tower', width_px: 384, depth_px: 128, storey_px: 64, parts: { lower: 'TW-B-lower-A', crown: 'TW-B-crown-A' }, tiers: [{ height_px: 258, part: 'lower' }, { height_px: 156, part: 'crown' }], _doc: 'ring tower' }));
+    writeFileSync(join(forge, 'pixelforge', 'building', 'specs', 'broken.json'), '{');
+    writeFileSync(join(forge, 'pixelforge', 'building', 'specs', 'nowidth.json'), '{"tiers": [{"storeys": 2}]}');
+    writeFileSync(join(forge, 'pixelforge', 'building', 'specs', 'sky.json'), JSON.stringify({ id: 'TW-SKY', width_px: 384, parts: { podium: 'P', shaft: null }, tiers: [{ height_px: 321, part: 'podium' }, { storeys: 4, part: 'shaft (proposal)' }] }));
+    writeFileSync(join(uploadsDir(repo), 'facade.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'crown.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'spec.json'), '{}');
+    install = { home: forge, pkg: forge, launcher: join(forge, 'mcp_launcher.py'), python: join(forge, 'python') };
+    // python stand-in: jobcli building-* (answer from <cmd>.out with OUT = the output dir, exit from <cmd>.exit),
+    // the building worker (tiles from tiles.out, compose copies a marker) and the job worker `create`.
+    writeFileSync(install.python, [
+      '#!/bin/sh',
+      `cd "${forge}"`,
+      'if [ "$5" = --json ]; then printf "%s\\n" "$@" | tail -n +6 > "args-$6.txt"; [ -f "$6.sleep" ] && sleep "$(cat "$6.sleep")"; mkdir -p "$8/masks"; echo PNG > "$8/$6.png"; echo PNG > "$8/masks/t0-roof.png"; echo "{}" > "$8/faces.json"; [ -f "$6.out" ] && sed "s#OUT#$8#g" "$6.out"; exit "$(cat "$6.exit" 2>/dev/null || echo 0)"; fi',
+      'if [ "$5" = tiles ]; then printf "%s" "$6" > tiles-arg.json; cat tiles.out; exit 0; fi',
+      'if [ "$5" = compose ]; then printf "%s" "$6" >> compose-arg.json; echo >> compose-arg.json; out=$(printf "%s" "$6" | sed -n \'s/.*"out":"\\([^"]*\\)".*/\\1/p\'); echo PAINTED > "$out"; echo \'{"composed":1,"skipped":[]}\'; exit 0; fi',
+      'if [ "$5" = create ]; then n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; printf "%s" "$7" > "create-$n.json"; mkdir -p "$6/e$n/out"; printf \'{"schema":"pixelforge.job/1","id":"e%s","tool":"edit","backend":"codex","status":"queued","created":"","updated":""}\' $n > "$6/e$n/job.json"; echo "{\\"jobId\\":\\"e$n\\",\\"status\\":\\"queued\\"}"; exit 0; fi',
+      'exit 9',
+    ].join('\n'));
+    chmodSync(install.python, 0o755);
+  });
+  afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+  const answer = (cmd: string, json: unknown, exit = 0) => {
+    writeFileSync(join(forge, `${cmd}.out`), `${JSON.stringify(json)}\n`);
+    writeFileSync(join(forge, `${cmd}.exit`), String(exit));
+  };
+  const args = (cmd: string) => readFileSync(join(forge, `args-${cmd}.txt`), 'utf8').trim().split('\n');
+
+  it('lists bundled specs from the specs directory and never throws', async () => {
+    expect(await listBuildingSpecs(null, 'not configured')).toEqual({ specs: [], errors: [{ error: 'not configured' }] });
+    const listing = await listBuildingSpecs(install);
+    expect(listing.specs).toEqual([{ name: 'sky', id: 'TW-SKY', width_px: 384, tiers: [{ part: 'podium', height_px: 321 }, { part: 'shaft (proposal)', storeys: 4 }], parts: { podium: 'P' } }, { name: 'tw-b', id: 'TW-B', mode: 'tower', width_px: 384, depth_px: 128, storey_px: 64, tiers: [{ part: 'lower', height_px: 258 }, { part: 'crown', height_px: 156 }], parts: { lower: 'TW-B-lower-A', crown: 'TW-B-crown-A' }, doc: 'ring tower' }]);
+    expect(listing.errors).toEqual([{ name: 'broken', error: 'spec is not valid JSON' }, { name: 'nowidth', error: 'spec is not valid' }]);
+    const old = await listBuildingSpecs({ ...install, pkg: join(base, 'old') });
+    expect(old.specs).toEqual([]);
+    expect(old.errors[0]?.error).toMatch(/no building specs/);
+  });
+
+  it('resolves spec arguments: listed names and uploaded JSON only', async () => {
+    expect(await buildingSpecArg(install, repo, 'tw-b')).toBe('tw-b');
+    await expect(buildingSpecArg(install, repo, 'tw-x')).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/unknown building spec tw-x \(available: sky, tw-b\)/) });
+    expect(await buildingSpecArg(install, repo, 'upload:spec.json')).toBe(join(uploadsDir(repo), 'spec.json'));
+    await expect(buildingSpecArg(install, repo, 'upload:facade.png')).rejects.toMatchObject({ status: 400 });
+    await expect(buildingSpecArg(install, repo, 'upload:none.json')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('rewrites output paths as step-relative ones', () => {
+    expect(relativize({ json: '/t/out/X.json', out: '/t/out', list: ['/t/out/a.png', '/t/other.png'], n: 3, q: { p: '/t/out/m/r.png' } }, '/t/out'))
+      .toEqual({ json: 'X.json', out: '.', list: ['a.png', '/t/other.png'], n: 3, q: { p: 'm/r.png' } });
+  });
+
+  it('runs building-guide with every flag into <building>/guide and records it', async () => {
+    answer('building-guide', { spec: 'TW-B', qa: { pass: true, deck_ratio: 1.75 }, files: ['guide.png'], out: 'OUT/guide.png' });
+    const result = await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b', part: 'crown', yaw: -8, depthPx: 128, mode: 'tower', compare: ['upload:facade.png', 'upload:crown.png'] });
+    expect(result).toMatchObject({ step: 'guide', ok: true, result: { qa: { deck_ratio: 1.75 }, out: 'guide.png' }, files: ['building-guide.png', 'faces.json', 'masks/t0-roof.png'] });
+    expect(args('building-guide')).toEqual(['building-guide', 'tw-b', expect.stringMatching(/\/\.guide-[^/]+\/out$/), '--part', 'crown', '--yaw=-8', '--depth-px', '128', '--mode', 'tower', '--compare', `${join(uploadsDir(repo), 'facade.png')},${join(uploadsDir(repo), 'crown.png')}`]);
+    const dir = buildingDir(repo, 'twb');
+    expect(readdirSync(dir).sort()).toEqual(['building.json', 'guide']);
+    expect((await readBuilding(repo, 'twb')).steps.guide?.input).toMatchObject({ spec: 'tw-b', part: 'crown' });
+    // exit 1 = roof not visible: kept, ok false; a re-run replaces the directory
+    answer('building-guide', { spec: 'TW-B', qa: { pass: false, deck_ratio: 0.1 } }, 1);
+    expect(await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).toMatchObject({ ok: false, result: { qa: { pass: false } } });
+    expect(args('building-guide')).toEqual(['building-guide', 'tw-b', expect.stringMatching(/out$/)]);
+    // exit 2 = an error: 409 with the last stderr line, nothing replaced
+    writeFileSync(join(forge, 'building-guide.out'), '');
+    writeFileSync(join(forge, 'building-guide.exit'), '2');
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/building-guide failed/) });
+    expect((await readBuilding(repo, 'twb')).steps.guide?.ok).toBe(false);
+    expect(readdirSync(dir).filter((n) => n.startsWith('.'))).toEqual([]);
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b', facade: 'upload:none.png' })).rejects.toMatchObject({ status: 404 });
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b', facade: 'upload:spec.json' })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('runs one building run per project at a time', async () => {
+    answer('building-guide', { qa: { pass: true } });
+    writeFileSync(join(forge, 'building-guide.sleep'), '1');
+    const first = runBuildingGuide(install, repo, { building: 'a', spec: 'tw-b' });
+    await expect(runBuildingFaces(install, repo, { building: 'b', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/already in progress/) });
+    await expect(first).resolves.toMatchObject({ ok: true });
+    answer('building-faces', { faces: ['t0-roof'], roof_visible: { pass: true }, facade_colours_ok: true });
+    await expect(runBuildingFaces(install, repo, { building: 'b', spec: 'tw-b' })).resolves.toMatchObject({ ok: true });
+  }, 15_000);
+
+  it('serves building files inside the building directory only', async () => {
+    answer('building-guide', { qa: { pass: true } });
+    await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' });
+    expect(await resolveBuildingFile(repo, 'twb', 'guide/building-guide.png')).toMatchObject({ type: 'image/png' });
+    expect(await resolveBuildingFile(repo, 'twb', 'building.json')).toMatchObject({ type: 'application/json' });
+    await expect(resolveBuildingFile(repo, 'twb', '../../pixel-uploads/facade.png')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveBuildingFile(repo, 'twb', '/etc/passwd')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveBuildingFile(repo, 'twb', 'guide/none.png')).rejects.toMatchObject({ status: 404 });
+    await expect(resolveBuildingFile(repo, 'nope', 'guide/x.png')).rejects.toMatchObject({ status: 404 });
+    await expect(resolveBuildingFile(repo, '../x', 'guide/x.png')).rejects.toMatchObject({ status: 400 });
+    writeFileSync(join(buildingDir(repo, 'twb'), 'guide', 'run.sh'), 'x');
+    await expect(resolveBuildingFile(repo, 'twb', 'guide/run.sh')).rejects.toMatchObject({ status: 400 });
+    symlinkSync(join(uploadsDir(repo), 'facade.png'), join(buildingDir(repo, 'twb'), 'guide', 'link.png'));
+    await expect(resolveBuildingFile(repo, 'twb', 'guide/link.png')).rejects.toMatchObject({ status: 400 });
+    expect((await listBuildings(repo)).buildings.map((b) => b.name)).toEqual(['twb']);
+  });
+
+  it('exports with the facades bottom to top, id and whole; paints face tiles through edit jobs and composes them', async () => {
+    answer('building-faces', { faces: ['t0-roof', 't0-side-w'], roof_visible: { pass: true }, facade_colours_ok: true });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b', part: 'crown', facade: 'upload:crown.png' });
+    expect(args('building-faces')).toEqual(['building-faces', 'tw-b', expect.stringMatching(/out$/), '--part', 'crown', '--facade', join(uploadsDir(repo), 'crown.png')]);
+    answer('building-export', { id: 'TW-B', json: 'OUT/TW-B.json', qa: { ok: true, errors: [] }, contract_errors: [], ok: true });
+    const exported = await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png', 'upload:crown.png'], id: 'TW-B', whole: 'whole/TW-B.png' });
+    expect(exported).toMatchObject({ ok: true, result: { json: 'TW-B.json' } });
+    expect(args('building-export')).toEqual(['building-export', 'tw-b', expect.stringMatching(/out$/), '--facade', `${join(uploadsDir(repo), 'facade.png')},${join(uploadsDir(repo), 'crown.png')}`, '--id', 'TW-B', '--whole', 'whole/TW-B.png']);
+
+    // paint: tiles become uploads, one edit job each with the style profile
+    writeFileSync(join(uploadsDir(repo), 'bt-t0-roof-0.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'bt-t0-roof-0-mask.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'bt-t0-side-w-0.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'bt-t0-side-w-0-mask.png'), 'PNG');
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify([
+      { face: 't0-roof', kind: 'roof', rect: [112, 0, 192, 112], source: 'bt-t0-roof-0.png', mask: 'bt-t0-roof-0-mask.png' },
+      { face: 't0-side-w', kind: 'side-w', rect: [0, 112, 112, 76], source: 'bt-t0-side-w-0.png', mask: 'bt-t0-side-w-0-mask.png' },
+    ]));
+    const painted = await paintBuilding(install, repo, { building: 'twb', target: 'faces', faces: ['t0-roof', 't0-side-w'], instruction: 'red brick' }, style);
+    expect(painted.paint.faces?.tiles.map((t) => [t.face, t.jobId, t.status])).toEqual([['t0-roof', 'e1', 'queued'], ['t0-side-w', 'e2', 'queued']]);
+    const tilesArg = JSON.parse(readFileSync(join(forge, 'tiles-arg.json'), 'utf8'));
+    expect(tilesArg).toMatchObject({ target: 'faces', base: join(buildingDir(repo, 'twb'), 'faces', 'faces.png'), only: ['t0-roof', 't0-side-w'], max: PAINT_TILE_MAX, outDir: uploadsDir(repo) });
+    const created = JSON.parse(readFileSync(join(forge, 'create-1.json'), 'utf8'));
+    expect(created).toMatchObject({ tool: 'edit', source: join(uploadsDir(repo), 'bt-t0-roof-0.png'), mask: join(uploadsDir(repo), 'bt-t0-roof-0-mask.png'), style: 'brinkrunners-city-v0', backend: 'codex' });
+    expect(created.instruction).toMatch(/roof deck.*red brick$/);
+
+    // the first job finishes: export composes it into painted/faces and passes that directory
+    const job = join(jobsDir(repo), 'e1');
+    writeFileSync(join(job, 'job.json'), readFileSync(join(job, 'job.json'), 'utf8').replace('"queued"', '"done"'));
+    writeFileSync(join(job, 'out', 'edited.png'), 'PNG');
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    const exportArgs = args('building-export');
+    expect(exportArgs.slice(-2)).toEqual(['--faces', join(buildingDir(repo, 'twb'), 'painted', 'faces')]);
+    const compose = JSON.parse(readFileSync(join(forge, 'compose-arg.json'), 'utf8').trim());
+    expect(compose.tiles).toEqual([{ jobId: 'e1', rect: [112, 0, 192, 112], image: join(job, 'out', 'edited.png'), mask: join(uploadsDir(repo), 'bt-t0-roof-0-mask.png') }]);
+    expect(readFileSync(join(buildingDir(repo, 'twb'), 'painted', 'faces', 'faces.png'), 'utf8').trim()).toBe('PAINTED');
+    const after = await readBuilding(repo, 'twb');
+    expect(after.paint.faces?.composed).toBe(1);
+    expect(after.paint.faces?.tiles.map((t) => t.status)).toEqual(['done', 'queued']);
+    // usePainted false: no --faces
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'], usePainted: false });
+    expect(args('building-export')).not.toContain('--faces');
+    // a new faces sheet drops the stale paint
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    expect((await readBuilding(repo, 'twb')).paint.faces).toBeUndefined();
+  }, 20_000);
+
+  it('paints the reference only after an export and refuses unknown buildings or empty tiles', async () => {
+    await expect(paintBuilding(install, repo, { building: 'none', target: 'faces' }, style)).rejects.toMatchObject({ status: 404 });
+    answer('building-guide', { qa: { pass: true } });
+    await runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' });
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/faces step first/) });
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/export step first/) });
+    answer('building-export', { id: 'TW-B', ok: false, qa: { ok: false, errors: ['(e) reference render identical 0.9 < 0.98'] } }, 1);
+    // fake export writes <cmd>.png; the reference image is named <id>.reference.png
+    const exported = await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    expect(exported.ok).toBe(false);
+    writeFileSync(join(buildingDir(repo, 'twb'), 'export', 'TW-B.reference.png'), 'PNG');
+    writeFileSync(join(forge, 'tiles.out'), '[]');
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/nothing to paint/) });
+    expect(JSON.parse(readFileSync(join(forge, 'tiles-arg.json'), 'utf8'))).toMatchObject({ target: 'reference', base: join(buildingDir(repo, 'twb'), 'paint', 'reference-base.png') });
+  });
+
+  it('says what each face is in the paint prompt', () => {
+    expect(paintPrompt('roof')).toMatch(/roof deck seen from above/);
+    expect(paintPrompt('side-e')).toMatch(/side wall/);
+    expect(paintPrompt('crown-s')).toMatch(/crown/);
+    expect(paintPrompt('reference', ' warm light ')).toMatch(/setback decks.*warm light$/);
+    expect(paintPrompt('weird')).toMatch(/this building surface/);
+  });
+});
+
+// Real Python (PixelForge venv: numpy + PIL) for the building worker, and the whole pipeline against a PixelForge
+// checkout with building-guide/faces/export (`PIXELFORGE_TEST_PKG=<pixel-studio checkout>` or `<PixelArt>/tools/pixelforge`).
+const realPython = join(process.env.PIXELFORGE_HOME ?? join(process.env.HOME ?? '', 'ai-projects', 'PixelArt_Skorowid_Games'), '.venv', 'bin', 'python');
+const realPkg = process.env.PIXELFORGE_TEST_PKG;
+const hasPil = existsSync(realPython) && (() => { try { execFileSync(realPython, ['-c', 'import numpy, PIL']); return true; } catch { return false; } })();
+const png = (path: string, code: string) => execFileSync(realPython, ['-c', `import sys, numpy as np; from PIL import Image\n${code}\nImage.fromarray(img, "RGBA").save(sys.argv[1])`, path]);
+const pixel = (path: string, x: number, y: number) => execFileSync(realPython, ['-c', 'import sys; from PIL import Image; print(list(Image.open(sys.argv[1]).convert("RGBA").getpixel((int(sys.argv[2]), int(sys.argv[3])))))', path, String(x), String(y)]).toString().trim();
+
+describe.skipIf(!hasPil)('building worker (real Python)', () => {
+  let base: string;
+  beforeEach(() => { base = mkdtempSync(join(tmpdir(), 'cez-pixel-bworker-')); });
+  afterEach(() => rmSync(base, { recursive: true, force: true }));
+  const run = (mode: string, arg: unknown) => JSON.parse(execFileSync(realPython, ['-I', '-c', BUILDING_WORKER, base, mode, JSON.stringify(arg)]).toString());
+
+  it('cuts faces into <= 256 px tiles with masks and composes edits back inside the masks only', () => {
+    // a 600x300 sheet: face A 520x300 (3x2 tiles), face B 40x40 with no paint pixels (skipped)
+    png(join(base, 'faces.png'), 'img = np.zeros((300, 600, 4), np.uint8); img[..., 3] = 255; img[..., 0] = 90');
+    png(join(base, 'paint.png'), 'img = np.zeros((300, 600, 4), np.uint8); img[..., 3] = 255; img[:, :520, :3] = 255');
+    writeFileSync(join(base, 'faces.json'), JSON.stringify({ faces: [{ id: 'A', kind: 'roof', rect: [0, 0, 520, 300] }, { id: 'B', kind: 'side-w', rect: [540, 0, 40, 40] }] }));
+    execFileSync(realPython, ['-c', 'import sys; from PIL import Image; Image.open(sys.argv[1]).convert("L").save(sys.argv[1])', join(base, 'paint.png')]);
+    const tiles = run('tiles', { target: 'faces', base: join(base, 'faces.png'), paintMask: join(base, 'paint.png'), facesJson: join(base, 'faces.json'), only: null, outDir: base, max: 256, prefix: 'p' }) as Array<{ face: string; rect: number[]; source: string; mask: string }>;
+    expect(tiles.map((t) => t.face)).toEqual(['A', 'A', 'A', 'A', 'A', 'A']);
+    expect(tiles.every((t) => t.rect[2]! <= 256 && t.rect[3]! <= 256)).toBe(true);
+    expect(tiles.reduce((s, t) => s + t.rect[2]! * t.rect[3]!, 0)).toBe(520 * 300);
+    expect(existsSync(join(base, tiles[0]!.source)) && existsSync(join(base, tiles[0]!.mask))).toBe(true);
+    // an "edit" of tile 0 paints its left half green; the mask covers only the left 10 columns
+    const t = tiles[0]!;
+    png(join(base, 'edit.png'), `img = np.zeros((${t.rect[3]}, ${t.rect[2]}, 4), np.uint8); img[...] = (0, 200, 0, 255)`);
+    png(join(base, 'm.png'), `img = np.zeros((${t.rect[3]}, ${t.rect[2]}, 4), np.uint8); img[..., 3] = 255; img[:, :10, :3] = 255`);
+    expect(run('compose', { base: join(base, 'faces.png'), tiles: [{ jobId: 'e1', rect: t.rect, image: join(base, 'edit.png'), mask: join(base, 'm.png') }, { jobId: 'bad', rect: [0, 0, 5, 5], image: join(base, 'edit.png'), mask: join(base, 'm.png') }], out: join(base, 'out.png') }))
+      .toEqual({ composed: 1, skipped: ['bad'] });
+    expect(pixel(join(base, 'out.png'), t.rect[0]! + 2, t.rect[1]! + 2)).toBe('[0, 200, 0, 255]');
+    expect(pixel(join(base, 'out.png'), t.rect[0]! + 20, t.rect[1]! + 2)).toBe('[90, 0, 0, 255]');
+    // only: a face filter; B has no paint pixels
+    expect(run('tiles', { target: 'faces', base: join(base, 'faces.png'), paintMask: join(base, 'paint.png'), facesJson: join(base, 'faces.json'), only: ['B'], outDir: base, max: 256, prefix: 'q' })).toEqual([]);
+  }, 30_000);
+});
+
+const hasBuilding = Boolean(realPkg && existsSync(join(realPkg, 'pixelforge', 'building', 'export3d.py')));
+describe.skipIf(!hasPil || !hasBuilding)('current PixelForge building pipeline', () => {
+  it('guide -> faces -> paint tiles -> compose -> export with real PixelForge (no image generation)', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'cez-pixel-realb-'));
+    try {
+      const repo = join(base, 'repo');
+      const install: PixelForgeInstall = { home: base, pkg: realPkg!, launcher: '', python: realPython };
+      mkdirSync(uploadsDir(repo), { recursive: true });
+      const specs = await listBuildingSpecs(install);
+      expect(specs.errors).toEqual([]);
+      for (const name of ['tw-b', 'tw-c', 'tw-sky']) expect(specs.specs.map((s) => s.name)).toContain(name);
+      // the PixelForge export test's synthetic tower: two parts, 160 px wide, a 2-tile deck
+      writeFileSync(join(uploadsDir(repo), 'spec.json'), JSON.stringify({ id: 'T-1', mode: 'tower', width_px: 160, depth_px: 128, storey_px: 64, tiers: [{ height_px: 120, part: 'lower' }, { height_px: 60, part: 'crown' }], parapet: { height_px: 8, width_px: 6 }, roof_equipment: [{ x: 0.1, z: 0.2, w: 0.2, d: 0.3, h_px: 16 }], canopies: [], crown: null, spire: null }));
+      const part = (name: string, w: number, h: number, seed: number) => png(join(uploadsDir(repo), name), `rng = np.random.default_rng(${seed}); pal = rng.integers(0, 256, (40, 3)); img = np.zeros((${h}, ${w}, 4), np.uint8); idx = rng.integers(0, 40, (${h} // 2 + 1, ${w} // 2 + 1)).repeat(2, 0).repeat(2, 1)[:${h}, :${w}]; img[..., :3] = pal[idx]; img[..., 3] = 255`);
+      part('lower.png', 160, 120, 1);
+      part('crown.png', 160, 60, 2);
+
+      const guide = await runBuildingGuide(install, repo, { building: 't1', spec: 'tw-b' });
+      expect(guide.ok).toBe(true);
+      expect(guide.files).toEqual(expect.arrayContaining(['guide.png', 'labels.png', 'guide.json']));
+      expect((guide.result.qa as { deck_ratio: number }).deck_ratio).toBeGreaterThanOrEqual(0.2);
+      const edit = await runBuildingGuide(install, repo, { building: 't1', spec: 'upload:spec.json', part: 'crown', facade: 'upload:crown.png' });
+      expect(edit.files).toEqual(expect.arrayContaining(['composite.png', 'paint-mask.png']));
+
+      const faces = await runBuildingFaces(install, repo, { building: 't1', spec: 'upload:spec.json' });
+      expect(faces.files).toEqual(expect.arrayContaining(['faces.json', 'faces.png', 'paint-mask.png']));
+      expect(faces.files.some((f) => f.startsWith('masks/'))).toBe(true);
+
+      const placeholder = await runBuildingExport(install, repo, { building: 't1', spec: 'upload:spec.json', facades: ['upload:lower.png', 'upload:crown.png'], id: 'T-1' });
+      expect(placeholder.result).toMatchObject({ id: 'T-1', provenance: 'placeholder', contract_errors: [] });
+      expect(placeholder.ok).toBe(true);
+      expect(placeholder.files).toEqual(expect.arrayContaining(['T-1.json', 'T-1.png', 'T-1.reference.png', 'T-1.qa.json']));
+      const doc = pixelBuilding3dSchema.parse(JSON.parse(readFileSync((await resolveBuildingFile(repo, 't1', 'export/T-1.json')).path, 'utf8')));
+      expect((doc as { sources?: Array<{ path: string }> }).sources?.map((x) => x.path)).toEqual(['assets/pixel-uploads/lower.png', 'assets/pixel-uploads/crown.png', 'T-1.reference.png']);
+      expect(doc.tiers.length).toBeGreaterThanOrEqual(1);
+
+      // real tiles of the faces sheet, an "edit" for each (flat colour), composed by the export
+      const dir = buildingDir(repo, 't1');
+      const tiles = JSON.parse(execFileSync(realPython, ['-I', '-c', BUILDING_WORKER, realPkg!, 'tiles', JSON.stringify({ target: 'faces', base: join(dir, 'faces', 'faces.png'), paintMask: join(dir, 'faces', 'paint-mask.png'), facesJson: join(dir, 'faces', 'faces.json'), only: null, outDir: uploadsDir(repo), max: 256, prefix: 'real' })]).toString()) as Array<{ face: string; kind: string; rect: [number, number, number, number]; source: string; mask: string }>;
+      expect(tiles.length).toBeGreaterThan(0);
+      const meta = JSON.parse(readFileSync(join(dir, 'building.json'), 'utf8'));
+      meta.paint = { faces: { target: 'faces', style: 'brinkrunners-city-v0', at: '', tiles: tiles.map((t, i) => ({ ...t, jobId: `j${i}`, status: 'done' })) } };
+      writeFileSync(join(dir, 'building.json'), JSON.stringify(meta));
+      tiles.forEach((t, i) => {
+        const job = join(jobsDir(repo), `j${i}`);
+        mkdirSync(join(job, 'out'), { recursive: true });
+        writeFileSync(join(job, 'job.json'), JSON.stringify({ schema: 'pixelforge.job/1', id: `j${i}`, tool: 'edit', backend: 'codex', status: 'done', created: '', updated: '' }));
+        png(join(job, 'out', 'edited.png'), `img = np.zeros((${t.rect[3]}, ${t.rect[2]}, 4), np.uint8); img[...] = (120, 90, 70, 255)`);
+      });
+      const painted = await runBuildingExport(install, repo, { building: 't1', spec: 'upload:spec.json', facades: ['upload:lower.png', 'upload:crown.png'], id: 'T-1' });
+      expect(painted.input).toMatchObject({ painted: ['faces'] });
+      expect(painted.result).toMatchObject({ id: 'T-1', contract_errors: [] });
+      expect((await readBuilding(repo, 't1')).paint.faces?.composed).toBe(tiles.length);
+      expect(existsSync(join(dir, 'painted', 'faces', 'faces.json'))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 300_000);
+});

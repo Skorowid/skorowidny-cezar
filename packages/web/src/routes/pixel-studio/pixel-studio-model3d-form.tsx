@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input'
 import { toast } from '@/components/ui/toaster'
 import { cn } from '@/lib/utils'
 
-import { TOOL_LABEL, editSourceOptions } from './pixel-studio-model'
+import { GEN_TOOL_LABEL, editSourceOptions, type GenTool } from './pixel-studio-model'
 import { MAX_HEROES, anchorsPayload, heroProblem, imagePoint, modelQa, newHero, nextAnchor, styleCamera, type HeroDraft } from './pixel-studio-model3d'
 import { ModelPreview } from './pixel-studio-model3d-viewer'
 
@@ -28,7 +28,6 @@ const FIELD = 'flex flex-col gap-1 text-ui'
 const SELECT = 'h-9 rounded-md border border-border bg-background px-2 text-ui outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
 const CHECKER = 'repeating-conic-gradient(var(--color-muted) 0% 25%, transparent 0% 50%) 50% / 16px 16px'
 
-type GenTool = PixelJob['tool']
 
 export function Model3dForm({ jobs, onTool, onStarted, styleId, onStyle }: { jobs: PixelJob[]; onTool: (tool: GenTool) => void; onStarted: (id: string) => void; styleId: string; onStyle: (id: string) => void }) {
   const queryClient = useQueryClient()
@@ -130,7 +129,7 @@ export function Model3dForm({ jobs, onTool, onStarted, styleId, onStyle }: { job
         <label className={FIELD}>
           Tool
           <select aria-label="Tool" className={SELECT} value="model3d" onChange={(e) => onTool(e.target.value as GenTool)}>
-            {(Object.keys(TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}
+            {(Object.keys(GEN_TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}
           </select>
         </label>
         <label className={FIELD}>

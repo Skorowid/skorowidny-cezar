@@ -1,5 +1,17 @@
 # skorowidny-cezar changes
 
+## 2026-12-01 — Pixel Studio: "Budynek 3D -> sciany" (PS-13, D-250, technology C)
+
+- New Generate tool and API (`/pixel-studio/buildings/{specs,guide,faces,export,paint}`, `buildings/:building[/file]`):
+  PixelForge PS-10 `building-guide` and PS-12 `building-faces` / `building-export` (brinkrunners.building3d/0.1) on one
+  work directory `assets/buildings/<name>/`, local machine only, one run per project, every call through `execTree`.
+- Faces are painted by ordinary Codex `edit` jobs per ≤ 256 px tile (style `brinkrunners-city-v0` by default); the next
+  export composes the finished tiles and passes them to PixelForge (`--faces`, `--reference`).
+- QA badges (roof visible, seams, texel density, contract §4.3, provenance) and a three.js preview of the export.
+- MCP tools `building_guide`, `building_faces`, `building_export` are added to PixelForge's own MCP server (pixel-studio
+  branch `feat/ps-13-mcp-building`), which the private `pixelforge` entry already starts.
+- Contract: `pixelBuilding*` schemas in `packages/contract/src/pixel-studio.ts`; BACKWARD_COMPATIBILITY.md lists the routes.
+
 ## 2026-12-01 — Pixel Studio: Codex re-review B1/B2 (late orphans, late success)
 
 - Every PixelForge run gets `CEZ_PIXEL_TREE=<uuid>` in its environment; `treePids` finds descendants of the run and every

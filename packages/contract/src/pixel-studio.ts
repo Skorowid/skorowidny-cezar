@@ -7,7 +7,8 @@ import { z } from 'zod';
 // Workspace:  GET/PUT /workspace/pixel-studio, PUT /workspace/pixel-studio/projects/:projectId
 // Project:    /p/:projectId/pixel-studio/{jobs,jobs/:jobId,jobs/:jobId/file,jobs/:jobId/process,
 //             jobs/:jobId/collect,gpu-queue,gpu-queue/sync,styles,styles/:styleId/references/:name,
-//             model3d/templates,model3d/fit}
+//             model3d/templates,model3d/fit,buildings,buildings/specs,buildings/{guide,faces,export,paint},
+//             buildings/:building,buildings/:building/file}
 // Author: Skorowid
 
 export const pixelStudioProjectStatusSchema = z.enum(['connected', 'disconnected', 'foreign', 'broken', 'missing']);
@@ -370,3 +371,162 @@ export const pixelModelFitResultSchema = z.object({
   mesh: pixelMeshSchema,
 });
 export type PixelModelFitResult = z.infer<typeof pixelModelFitResultSchema>;
+
+// ---- building3d (PS-13, D-250): "Budynek 3D -> sciany", technology C ------------------------------
+// PixelForge `jobcli building-guide | building-faces | building-export` (pixel-studio docs/building-guide.md,
+// docs/building-faces.md). One work directory per building: `assets/buildings/<building>/{guide,faces,export,
+// paint,painted}`; files are served by `buildings/:building/file`. Local machine only (like the model3d fit).
+
+/** A work directory name under `assets/buildings/`. */
+export const pixelBuildingNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'must be a building name').refine((n) => n !== 'specs', '"specs" is reserved');
+/** A bundled massing spec (`pixelforge/building/specs/<name>.json`) or an uploaded spec JSON (`upload:<name>.json`). */
+export const pixelBuildingSpecRefSchema = z.union([
+  z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'must be a spec name'),
+  z.string().regex(/^upload:[A-Za-z0-9][A-Za-z0-9_.-]{0,115}\.json$/, 'must be upload:<name>.json'),
+]);
+const buildingPart = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/, 'must be a tier part name or index');
+
+export const pixelBuildingSpecSchema = z.object({
+  /** Bundled file name without `.json` (what `spec` takes). */
+  name: z.string(),
+  /** The spec's own `id` (building id in the export). */
+  id: z.string(),
+  mode: z.string().optional(),
+  width_px: z.number(),
+  depth_px: z.number().optional(),
+  storey_px: z.number().optional(),
+  /** Bottom to top; a tier gives `height_px` or `storeys` (× `storey_px`). */
+  tiers: z.array(z.object({ part: z.string().optional(), height_px: z.number().optional(), storeys: z.number().optional() })).min(1),
+  /** Tier part → approved sprite id; parts without an approved sprite are left out. */
+  parts: z.record(z.string(), z.string()),
+  doc: z.string().optional(),
+});
+export type PixelBuildingSpec = z.infer<typeof pixelBuildingSpecSchema>;
+export const pixelBuildingSpecListSchema = z.object({
+  specs: z.array(pixelBuildingSpecSchema),
+  errors: z.array(z.object({ name: z.string().optional(), error: z.string() })),
+});
+export type PixelBuildingSpecList = z.infer<typeof pixelBuildingSpecListSchema>;
+
+/** `POST …/buildings/guide` — PS-10 guide (massing) or edit layout (with `facade`) + roof-visible QA. */
+export const pixelBuildingGuideInputSchema = z.object({
+  building: pixelBuildingNameSchema,
+  spec: pixelBuildingSpecRefSchema,
+  part: buildingPart.optional(),
+  /** Approved facade of that part (upload or job file): edit layout, pasted 1:1. */
+  facade: fileRef.optional(),
+  /** Side-wall fragment (model3d azimuth, degrees); 0 = T-371 canon. */
+  yaw: finite.min(-45).max(45).default(0),
+  /** Footprint depth override in world px (multiples of 8 keep whole rows). */
+  depthPx: z.number().int().min(8).max(1024).multipleOf(8).optional(),
+  mode: z.enum(['tower', 'low']).optional(),
+  /** Reference images for a side-by-side `compare.png`. */
+  compare: z.array(fileRef).max(4).optional(),
+}).strict().refine((x) => !(x.facade && x.yaw), { path: ['yaw'], message: 'yaw applies to massing guides only (PixelForge keeps an edit layout at yaw 0)' });
+export type PixelBuildingGuideInput = z.input<typeof pixelBuildingGuideInputSchema>;
+
+/** `POST …/buildings/faces` — PS-12 per-face paint guides + masks. */
+export const pixelBuildingFacesInputSchema = z.object({
+  building: pixelBuildingNameSchema,
+  spec: pixelBuildingSpecRefSchema,
+  part: buildingPart.optional(),
+  facade: fileRef.optional(),
+}).strict();
+export type PixelBuildingFacesInput = z.input<typeof pixelBuildingFacesInputSchema>;
+
+/** `POST …/buildings/export` — `brinkrunners.building3d/0.1` json + atlas + QA §4.3. */
+export const pixelBuildingExportInputSchema = z.object({
+  building: pixelBuildingNameSchema,
+  spec: pixelBuildingSpecRefSchema,
+  /** Approved sprite(s), bottom to top (one tier per part). */
+  facades: z.array(fileRef).min(1).max(8),
+  /** Building id in the export (default: the spec id). */
+  id: pixelBuildingNameSchema.optional(),
+  /** `static_check.whole` written into the JSON, e.g. `whole/SM-7-B.png`. */
+  whole: z.string().max(200).regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/).refine((p) => !p.split('/').includes('..'), 'no ..').optional(),
+  /** Use the composed Codex paint (`painted/faces`, `painted/reference.png`) when there is one. */
+  usePainted: z.boolean().default(true),
+}).strict();
+export type PixelBuildingExportInput = z.input<typeof pixelBuildingExportInputSchema>;
+
+/**
+ * `POST …/buildings/paint` — one Codex `edit` job per paintable face tile (≤ 256 px, the edit limit) with a style
+ * profile: `faces` paints the faces sheet (walls, roof, crown), `reference` the roof of the export's reference image.
+ */
+export const pixelBuildingPaintInputSchema = z.object({
+  building: pixelBuildingNameSchema,
+  target: z.enum(['faces', 'reference']),
+  style: pixelStyleIdSchema.default('brinkrunners-city-v0'),
+  /** Face ids to paint (default: every face with paint pixels). */
+  faces: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/)).max(64).optional(),
+  /** Extra instruction appended to the per-face prompt. */
+  instruction: z.string().max(1000).optional(),
+}).strict();
+export type PixelBuildingPaintInput = z.input<typeof pixelBuildingPaintInputSchema>;
+
+export const pixelBuildingStepSchema = z.enum(['guide', 'faces', 'export']);
+export type PixelBuildingStep = z.infer<typeof pixelBuildingStepSchema>;
+/** One step run: the PixelForge JSON answer (paths made step-relative), its files and when it ran. */
+export const pixelBuildingStepResultSchema = z.object({
+  step: pixelBuildingStepSchema,
+  /** guide: roof visible; faces: always true; export: QA §4.3 ok and no contract errors. */
+  ok: z.boolean(),
+  result: z.record(z.string(), z.unknown()),
+  /** Step-relative files (`masks/t0-roof.png`, `TW-B.json`, …). */
+  files: z.array(z.string()),
+  input: z.record(z.string(), z.unknown()),
+  at: z.string(),
+});
+export type PixelBuildingStepResult = z.infer<typeof pixelBuildingStepResultSchema>;
+
+export const pixelBuildingPaintTileSchema = z.object({
+  face: z.string(),
+  kind: z.string(),
+  /** Tile rectangle in the painted image: x, y, w, h. */
+  rect: z.tuple([z.number(), z.number(), z.number(), z.number()]),
+  /** Upload names of the tile image and its mask (the edit job's source and mask). */
+  source: z.string(),
+  mask: z.string(),
+  jobId: z.string(),
+  status: pixelJobStatusSchema.optional(),
+});
+export const pixelBuildingPaintSchema = z.object({
+  target: z.enum(['faces', 'reference']),
+  style: z.string(),
+  at: z.string(),
+  tiles: z.array(pixelBuildingPaintTileSchema),
+  /** Tiles whose job finished and were composed into `painted/`. */
+  composed: z.number().optional(),
+});
+export type PixelBuildingPaint = z.infer<typeof pixelBuildingPaintSchema>;
+
+export const pixelBuildingSchema = z.object({
+  name: z.string(),
+  spec: z.string().optional(),
+  updated: z.string(),
+  steps: z.object({ guide: pixelBuildingStepResultSchema.optional(), faces: pixelBuildingStepResultSchema.optional(), export: pixelBuildingStepResultSchema.optional() }),
+  paint: z.object({ faces: pixelBuildingPaintSchema.optional(), reference: pixelBuildingPaintSchema.optional() }),
+});
+export type PixelBuilding = z.infer<typeof pixelBuildingSchema>;
+export const pixelBuildingListSchema = z.object({ buildings: z.array(pixelBuildingSchema), problems: z.array(z.string()) });
+export type PixelBuildingList = z.infer<typeof pixelBuildingListSchema>;
+
+/** `brinkrunners.building3d/0.1` (PC contract, DRAFT): what the cockpit's 3D preview reads. Rects are x, y, w, h. */
+const atlasRect = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+const range = z.tuple([z.number(), z.number()]);
+export const pixelBuilding3dSchema = z.object({
+  schema: z.literal('brinkrunners.building3d/0.1'),
+  id: z.string(),
+  provenance: z.string(),
+  atlas: z.object({ image: z.string(), size: z.tuple([z.number(), z.number()]), pad: z.number() }).passthrough(),
+  footprint: z.object({ w: z.number(), d: z.number() }).passthrough(),
+  tiers: z.array(z.object({
+    id: z.string(),
+    x: range,
+    z: range,
+    h: range,
+    faces: z.object({ front: atlasRect, top: atlasRect, left: atlasRect.optional(), right: atlasRect.optional() }).passthrough(),
+  }).passthrough()),
+  cards: z.array(z.object({ id: z.string(), x: range, z: z.number(), h: range, face: atlasRect }).passthrough()).default([]),
+}).passthrough();
+export type PixelBuilding3d = z.infer<typeof pixelBuilding3dSchema>;

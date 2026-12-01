@@ -14,6 +14,7 @@ import { toast } from '@/components/ui/toaster'
 import { cn } from '@/lib/utils'
 
 import {
+  GEN_TOOL_LABEL,
   PALETTES,
   TOOL_LABEL,
   editSourceOptions,
@@ -29,9 +30,11 @@ import {
   styleReferences,
   styledPayload,
   tagSequence,
+  type GenTool,
   type Sheet,
   type StyleFormDefaults,
 } from './pixel-studio-model'
+import { Building3dForm } from './pixel-studio-building3d-form'
 import { Model3dForm, Model3dJobPanel } from './pixel-studio-model3d-form'
 
 /**
@@ -344,7 +347,6 @@ function SpritePlayer({ sheet, src }: { sheet: Sheet; src: string }) {
 const FIELD = 'flex flex-col gap-1 text-ui'
 const SELECT = 'h-9 rounded-md border border-border bg-background px-2 text-ui outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
 
-type GenTool = PixelJob['tool']
 type ImageKind = 'scene' | 'map' | 'object'
 
 /**
@@ -581,6 +583,9 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
   if (tool === 'model3d') {
     return <Model3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
   }
+  if (tool === 'building3d') {
+    return <Building3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} />
+  }
   if (!['character8', 'animate', 'tileset', 'image', 'ui', 'edit'].includes(tool)) {
     return <NewToolForm tool={tool} jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
   }
@@ -597,7 +602,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
             <option value="image">Scene, map or object</option>
             <option value="ui">UI elements</option>
             <option value="edit">Edit / inpaint an image</option>
-            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d'] as const).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}
+            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d', 'building3d'] as const).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}
           </select>
         </label>
         <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />
@@ -877,7 +882,7 @@ export function NewToolForm({ tool, jobs, onTool, onStarted, styleId: styleProp,
     <UploadField label={`${label} upload`} value={upload} onChange={setUpload} />
   </div>
   return <form data-slot="pixel-generate" onSubmit={submit} className="flex max-w-2xl flex-col gap-3">
-    <label className={FIELD}>Tool<select aria-label="Tool" className={SELECT} value={tool} onChange={(e) => onTool(e.target.value as GenTool)}>{(Object.keys(TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}</select></label>
+    <label className={FIELD}>Tool<select aria-label="Tool" className={SELECT} value={tool} onChange={(e) => onTool(e.target.value as GenTool)}>{(Object.keys(GEN_TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}</select></label>
     <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />
     <StyleReferences style={currentStyle} tool={tool} />
     <label className={FIELD}>Generator<select aria-label="Generator" className={SELECT} value={backend} onChange={(e) => setBackend(e.target.value as typeof backend)}><option value="codex">Codex image_gen</option><option value="gpu">GPU cezar</option></select></label>

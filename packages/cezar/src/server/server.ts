@@ -387,7 +387,22 @@ import {
   syncGpuQueue as syncPixelGpuQueue,
 } from '../pixel-studio/pixel-studio.ts';
 import {
+  listBuildingSpecs as listPixelBuildingSpecs,
+  listBuildings as listPixelBuildings,
+  paintBuilding as paintPixelBuilding,
+  readBuilding as readPixelBuilding,
+  resolveBuildingFile as resolvePixelBuildingFile,
+  runBuildingExport as runPixelBuildingExport,
+  runBuildingFaces as runPixelBuildingFaces,
+  runBuildingGuide as runPixelBuildingGuide,
+} from '../pixel-studio/pixel-studio-building.ts';
+import {
   createPixelJobInputSchema,
+  pixelBuildingExportInputSchema,
+  pixelBuildingFacesInputSchema,
+  pixelBuildingGuideInputSchema,
+  pixelBuildingNameSchema,
+  pixelBuildingPaintInputSchema,
   pixelExportInputSchema,
   pixelModelFitInputSchema,
   pixelStyleIdSchema,
@@ -3530,6 +3545,7 @@ export function createApp(deps: ServerDeps) {
       },
     );
   const pixelJobParam = paramZodValidator(z.object({ jobId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/) }));
+  const pixelBuildingParam = paramZodValidator(z.object({ building: pixelBuildingNameSchema }));
   const pixelStudioRoutes = new Hono<ProjectApiEnv>()
     .get('/pixel-studio/jobs', async (c) => c.json(await listPixelJobs(c.get('project').root)))
     .get('/pixel-studio/jobs/:jobId', pixelJobParam, async (c) => {
@@ -3671,6 +3687,75 @@ export function createApp(deps: ServerDeps) {
         assertPixelModelRequest(await listPixelModelTemplates(install, root), input);
         if (input.style) assertKnownPixelStyle(await listPixelStyles(install, root), input.style);
         return c.json(await fitPixelModel(install, root, input));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    // building3d (PS-13, D-250): technology-C building pipeline; runs are local-machine only, one per project.
+    .get('/pixel-studio/buildings/specs', async (c) => {
+      const home = await readPixelHome(pixelPaths);
+      const install = home ? pixelInstallFor(home) : null;
+      const problem = install ? pixelInstallProblem(install) : 'PixelForge is not configured (Settings → Pixel Studio)';
+      return c.json(await listPixelBuildingSpecs(problem ? null : install, problem ?? undefined));
+    })
+    .get('/pixel-studio/buildings', async (c) => c.json(await listPixelBuildings(c.get('project').root)))
+    .get('/pixel-studio/buildings/:building', pixelBuildingParam, async (c) => {
+      try {
+        return c.json(await readPixelBuilding(c.get('project').root, c.req.valid('param').building));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    .get('/pixel-studio/buildings/:building/file', pixelBuildingParam, queryZodValidator(z.object({ path: queryValue })), async (c) => {
+      try {
+        const file = await resolvePixelBuildingFile(c.get('project').root, c.req.valid('param').building, c.req.valid('query').path ?? '');
+        return c.body(new Uint8Array(readFileSync(file.path)).buffer as ArrayBuffer, 200, {
+          'content-type': file.type,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          'cache-control': 'no-cache',
+        });
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    .post('/pixel-studio/buildings/guide', jsonZodValidator(pixelBuildingGuideInputSchema, { message: 'invalid building guide request' }), async (c) => {
+      if (!capabilities().localHandoff) return c.json({ error: 'Run Pixel Studio on the machine hosting cezar.' }, 409);
+      try {
+        return c.json(await runPixelBuildingGuide(await pixelInstall(), c.get('project').root, c.req.valid('json')));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    .post('/pixel-studio/buildings/faces', jsonZodValidator(pixelBuildingFacesInputSchema, { message: 'invalid building faces request' }), async (c) => {
+      if (!capabilities().localHandoff) return c.json({ error: 'Run Pixel Studio on the machine hosting cezar.' }, 409);
+      try {
+        return c.json(await runPixelBuildingFaces(await pixelInstall(), c.get('project').root, c.req.valid('json')));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    .post('/pixel-studio/buildings/export', jsonZodValidator(pixelBuildingExportInputSchema, { message: 'invalid building export request' }), async (c) => {
+      if (!capabilities().localHandoff) return c.json({ error: 'Run Pixel Studio on the machine hosting cezar.' }, 409);
+      try {
+        return c.json(await runPixelBuildingExport(await pixelInstall(), c.get('project').root, c.req.valid('json')));
+      } catch (err) {
+        if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
+        throw err;
+      }
+    })
+    .post('/pixel-studio/buildings/paint', jsonZodValidator(pixelBuildingPaintInputSchema, { message: 'invalid building paint request' }), async (c) => {
+      if (!capabilities().localHandoff) return c.json({ error: 'Start Pixel Studio jobs on the machine hosting cezar.' }, 409);
+      try {
+        const install = await pixelInstall();
+        const input = c.req.valid('json');
+        const style = assertKnownPixelStyle(await listPixelStyles(install, c.get('project').root), input.style);
+        return c.json(await paintPixelBuilding(install, c.get('project').root, input, style), 201);
       } catch (err) {
         if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);
         throw err;

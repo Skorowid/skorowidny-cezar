@@ -412,7 +412,7 @@ export function uploadPath(projectRoot: string, name: string): string {
 }
 
 /** An upload name as an absolute path inside the upload directory (symlinks resolved). */
-async function safeUploadPath(projectRoot: string, name: string): Promise<string> {
+export async function safeUploadPath(projectRoot: string, name: string): Promise<string> {
   const path = await realpath(uploadPath(projectRoot, name));
   const dir = await realpath(uploadsDir(projectRoot));
   if (!path.startsWith(dir + sep)) throw new PixelStudioRefusal('upload outside the upload directory', 400);
@@ -420,7 +420,7 @@ async function safeUploadPath(projectRoot: string, name: string): Promise<string
 }
 
 /** `upload:<name>` or `<jobId>/<job-relative path>` as an absolute, guarded path. */
-async function fileRefPath(projectRoot: string, ref: string): Promise<string> {
+export async function fileRefPath(projectRoot: string, ref: string): Promise<string> {
   if (ref.startsWith('upload:')) return safeUploadPath(projectRoot, ref.slice('upload:'.length));
   const [jobId, ...rest] = ref.split('/');
   return (await resolveJobFile(projectRoot, jobId ?? '', rest.join('/'))).path;
@@ -807,7 +807,7 @@ export function styleExplicitInput<T extends { tool: string }>(input: T, raw: un
 
 // ---- model3d (D-206): templates and the fit preview -------------------------------------------
 
-const JOBCLI = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge.jobcli"; runpy.run_module("pixelforge.jobcli", run_name="__main__")';
+export const JOBCLI = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge.jobcli"; runpy.run_module("pixelforge.jobcli", run_name="__main__")';
 const TEMPLATE_CACHE_MS = 15_000;
 const templateCache = new Map<string, { at: number; listing: Promise<PixelModelTemplateList> }>();
 

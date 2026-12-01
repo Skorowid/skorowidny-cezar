@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelModelFitResultSchema, pixelModelTemplateListSchema, pixelStudioStatusSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
+import { pixelBuildingListSchema, pixelBuildingSchema, pixelBuildingSpecListSchema, pixelBuildingStepResultSchema, pixelGpuQueueSchema, pixelJobListSchema, pixelJobSchema, pixelModelFitResultSchema, pixelModelTemplateListSchema, pixelStudioStatusSchema, pixelStyleListSchema } from '@open-mercato/cezar-contract';
 import { clearPixelModelTemplateCache, clearPixelStyleCache } from '../pixel-studio/pixel-studio.ts';
 import { RunStore } from '../runs/store.ts';
 import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
@@ -294,6 +294,69 @@ describe('Pixel Studio API', () => {
     const gif = await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs/m9/file?path=out%2Fturn.gif');
     expect(gif.status).toBe(200);
     expect(gif.headers.get('content-type')).toBe('image/gif');
+  });
+
+  it('building3d (PS-13): specs, guide/faces/export/paint validation, runs, building files and paint jobs', async () => {
+    clearPixelStyleCache();
+    const specs = pixelBuildingSpecListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/specs')).json());
+    expect(specs.specs).toEqual([]);
+    expect(specs.errors[0]?.error).toMatch(/not configured/);
+    const post = (step: string, body: unknown) => apiRequest(app, `/api/v1/p/repo/pixel-studio/buildings/${step}`, json('POST', body));
+    for (const [step, body] of [
+      ['guide', { building: '../x', spec: 'tw-b' }], ['guide', { building: 'b', spec: '/etc/passwd' }], ['guide', { building: 'b', spec: 'tw-b', yaw: 8, facade: 'upload:f.png' }],
+      ['faces', { building: 'b', spec: 'tw-b', extra: 1 }], ['export', { building: 'b', spec: 'tw-b', facades: [] }], ['paint', { building: 'b', target: 'walls' }],
+    ] as const) expect((await post(step, body)).status, `${step} ${JSON.stringify(body)}`).toBe(400);
+    expect((await post('guide', { building: 'b', spec: 'tw-b' })).status).toBe(409);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/b')).status).toBe(404);
+    expect(pixelBuildingListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings')).json()).buildings).toEqual([]);
+
+    const pkg = join(forge, 'tools', 'pixelforge');
+    mkdirSync(join(pkg, 'pixelforge', 'building', 'specs'), { recursive: true });
+    writeFileSync(join(pkg, 'pixelforge', 'building', 'specs', 'tw-b.json'), JSON.stringify({ id: 'TW-B', width_px: 384, parts: {}, tiers: [{ height_px: 258, part: 'lower' }] }));
+    mkdirSync(join(repoRoot, 'assets', 'pixel-uploads'), { recursive: true });
+    writeFileSync(join(repoRoot, 'assets', 'pixel-uploads', 'facade.png'), 'PNG');
+    writeFileSync(join(forge, 'listing.json'), JSON.stringify({ styles: [{ id: 'brinkrunners-city-v0', name: 'City', defaults: {}, references: [], tools: {} }], errors: [] }));
+    // python stand-in: jobcli building-* write a guide.png and answer; styles list
+    writeFileSync(join(forge, '.venv', 'bin', 'python'), [
+      '#!/bin/sh',
+      `cd "${forge}"`,
+      'if [ "$5" = --json ] && [ "$6" = building-guide ]; then printf "%s\\n" "$@" > guide-args.txt; mkdir -p "$8"; echo PNG > "$8/guide.png"; echo \'{"spec":"TW-B","qa":{"pass":true,"deck_ratio":1.75}}\'; exit 0; fi',
+      'if [ "$5" = --json ] && [ "$6" = building-faces ]; then mkdir -p "$8"; echo PNG > "$8/faces.png"; echo \'{"faces":["t0-roof"],"roof_visible":{"pass":true}}\'; exit 0; fi',
+      'if [ "$5" = --json ] && [ "$6" = building-export ]; then mkdir -p "$8"; echo PNG > "$8/TW-B.png"; echo \'{"schema":"brinkrunners.building3d/0.1"}\' > "$8/TW-B.json"; echo \'{"id":"TW-B","ok":false,"qa":{"ok":false,"errors":["(c) t.front: pad is not the duplicated edge"]},"contract_errors":[]}\'; exit 1; fi',
+      'cat listing.json',
+    ].join('\n'));
+    chmodSync(join(forge, '.venv', 'bin', 'python'), 0o755);
+    expect((await apiRequest(app, '/api/v1/workspace/pixel-studio', json('PUT', { home: forge }))).status).toBe(200);
+    expect(pixelBuildingSpecListSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/specs')).json()).specs.map((s) => s.name)).toEqual(['tw-b']);
+    expect((await post('guide', { building: 'b', spec: 'tw-x' })).status).toBe(400);
+    expect((await post('guide', { building: 'b', spec: 'tw-b', facade: 'upload:missing.png' })).status).toBe(404);
+    const guide = await post('guide', { building: 'b', spec: 'tw-b', facade: 'upload:facade.png', part: 'crown' });
+    expect(guide.status).toBe(200);
+    expect(pixelBuildingStepResultSchema.parse(await guide.json())).toMatchObject({ step: 'guide', ok: true, files: ['guide.png'] });
+    expect(readFileSync(join(forge, 'guide-args.txt'), 'utf8')).toContain(join(repoRoot, 'assets', 'pixel-uploads', 'facade.png'));
+    expect((await post('faces', { building: 'b', spec: 'tw-b' })).status).toBe(200);
+    const exported = await post('export', { building: 'b', spec: 'tw-b', facades: ['upload:facade.png'] });
+    expect(pixelBuildingStepResultSchema.parse(await exported.json())).toMatchObject({ ok: false, result: { qa: { errors: ['(c) t.front: pad is not the duplicated edge'] } } });
+    const building = pixelBuildingSchema.parse(await (await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/b')).json());
+    expect(Object.keys(building.steps).sort()).toEqual(['export', 'faces', 'guide']);
+    const file = await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/b/file?path=export%2FTW-B.json');
+    expect(file.status).toBe(200);
+    expect(file.headers.get('content-type')).toBe('application/json');
+    expect(file.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(file.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/b/file?path=..%2F..%2Fpixel-uploads%2Ffacade.png')).status).toBe(400);
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/buildings/..%2Fx/file?path=a.png')).status).toBe(400);
+    // paint: unknown style refused before anything runs
+    const unknown = await post('paint', { building: 'b', target: 'faces', style: 'village-v1' });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error: string }).error).toMatch(/unknown PixelForge style village-v1/);
+    // hosted cockpit: no runs
+    process.env.CEZ_REMOTE = '1';
+    const hosted = createApp({ repoRoot, bootProjectId: 'repo', store, manager: {} as RunManager, version: 'test', pixelStudioHome: join(base, 'home') });
+    for (const step of ['guide', 'faces', 'export', 'paint']) {
+      const body = step === 'export' ? { building: 'b', spec: 'tw-b', facades: ['upload:facade.png'] } : step === 'paint' ? { building: 'b', target: 'faces' } : { building: 'b', spec: 'tw-b' };
+      expect((await apiRequest(hosted, `/api/v1/p/repo/pixel-studio/buildings/${step}`, json('POST', body))).status, step).toBe(409);
+    }
   });
 
   it('lists the GPU queue', async () => {
