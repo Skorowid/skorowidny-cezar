@@ -194,6 +194,29 @@ adds no building rules of its own.
   being stopped") and retries the stop every 10 s until it confirms no process is left; only then does the queue start
   the next tile or the slot open. The tile says "stopping its worker did not finish" until then, never "stopped".
 
+### Round 3 fixes (Codex re-review of 5118d430, technical decisions)
+
+- **R2-3 temporary output of a surviving worker**: when a step's worker did not stop, `runStep` no longer removes its
+  `.<step>-*` temporary directory in `finally`; the removal is attached to the same retried stop the slot waits for
+  and runs only after it confirms no process is left. Test: a surviving writer, directory present while stop answers
+  false, gone after it answers true.
+- **R2-1 bounded mitigation (race NOT eliminated)**: threat model = a concurrent local process with write access to
+  the project directory that swaps a checked directory or file for a symlink while the cockpit works. Node has no
+  `openat`, so only a bounded mitigation is possible. Source copies: `open(O_RDONLY|O_NOFOLLOW)`, `fstat` on the
+  handle (regular file), data read from the handle, so a source swapped after the lstat is refused (400). Destination
+  copies: the parent's `realpath` must lie inside the building directory's real path immediately before the write; the
+  file is created with `O_CREAT|O_EXCL|O_NOFOLLOW` and written through the handle; the parent's `realpath` is checked
+  again afterwards and on mismatch the cockpit fails (400 "a building path leaves the building directory"), removing
+  the file only when its path still is the written inode and still inside the building. The same parent check runs
+  before the tiles worker (upload directory), the compose worker (output path) and a step's temporary output.
+- **Window that stays open**: between the destination parent's `realpath` check and the `open` of the destination
+  (and, for the Python workers, between the check and the worker's own path-based write), a parent directory swapped
+  to a symlink in that instant is still followed by the intermediate path components, so a file can be created
+  outside the building; the post-write re-check detects and reports it but cannot undo a write outside the building
+  (the cockpit never deletes outside it). Closing it needs directory-handle APIs (`openat`) that Node does not offer.
+- Tests (seams `buildingFsHooks`): source swapped after lstat, destination parent swapped before the check, parent
+  swapped after the write.
+
 ## Decision T-006 (technical)
 
 Jobs started by agents in a run worktree also land in the project's main library: the MCP entry sets

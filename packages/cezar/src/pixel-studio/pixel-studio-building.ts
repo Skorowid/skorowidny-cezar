@@ -1,6 +1,6 @@
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { constants, existsSync } from 'node:fs';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type {
   PixelBuilding,
@@ -323,15 +323,65 @@ async function assertNoSymlink(projectRoot: string, ...paths: string[]): Promise
   }
 }
 
+/** Test seams: run at the exact points of the check-then-use windows of `copyRegularFile` (round 3, R2-1). */
+export const buildingFsHooks: { afterSourceCheck?: (from: string) => Promise<void> | void; beforeDestCheck?: (to: string) => Promise<void> | void; afterWrite?: (to: string) => Promise<void> | void } = {};
+
+/** Refuse when the real path of `path`'s parent directory is not inside `confine` (a real directory path). */
+export async function assertParentConfined(confine: string, path: string): Promise<void> {
+  const parent = await realpath(dirname(path));
+  if (parent !== confine && !parent.startsWith(confine + sep)) throw new PixelStudioRefusal('a building path leaves the building directory', 400);
+}
+
 /**
- * Copy a regular file to `to`, never following a symlink at either end: the source must be a regular file (lstat), the
- * target is removed and created exclusively, so a link planted there fails instead of being written through
- * (round 2, review #1).
+ * Copy a regular file to `to` without following a symlink at the source (O_NOFOLLOW, fstat on the handle, data read from
+ * the handle) or at the destination (parent's realpath checked inside `confine` right before the write, file created
+ * with O_CREAT|O_EXCL|O_NOFOLLOW and written through the handle, parent re-checked after). Node has no openat, so a
+ * window remains between the parent's realpath check and the open of `to` (round 3, R2-1; docs/skorowidny-cezar/pixel-studio.md).
  */
-async function copyRegularFile(projectRoot: string, from: string, to: string): Promise<void> {
-  if (!(await lstat(from)).isFile()) throw new PixelStudioRefusal(`not a regular file in a building path: ${from.slice(resolve(projectRoot).length + 1)}`, 400);
-  await rm(to, { force: true });
-  await copyFile(from, to, constants.COPYFILE_EXCL);
+async function copyRegularFile(projectRoot: string, confine: string, from: string, to: string): Promise<void> {
+  const rel = (path: string) => path.slice(resolve(projectRoot).length + 1);
+  if (!(await lstat(from)).isFile()) throw new PixelStudioRefusal(`not a regular file in a building path: ${rel(from)}`, 400);
+  await buildingFsHooks.afterSourceCheck?.(from);
+  let src;
+  try {
+    src = await open(from, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') throw new PixelStudioRefusal(`symlink in a building path: ${rel(from)}`, 400);
+    throw err;
+  }
+  try {
+    if (!(await src.stat()).isFile()) throw new PixelStudioRefusal(`not a regular file in a building path: ${rel(from)}`, 400);
+    const data = await src.readFile();
+    await rm(to, { force: true });
+    await buildingFsHooks.beforeDestCheck?.(to);
+    await assertParentConfined(confine, to);
+    let dst;
+    try {
+      dst = await open(to, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    } catch (err) {
+      if (['ELOOP', 'EEXIST'].includes((err as NodeJS.ErrnoException).code ?? '')) throw new PixelStudioRefusal(`symlink in a building path: ${rel(to)}`, 400);
+      throw err;
+    }
+    let written;
+    try {
+      await dst.writeFile(data);
+      written = await dst.stat();
+    } finally {
+      await dst.close();
+    }
+    await buildingFsHooks.afterWrite?.(to);
+    try {
+      await assertParentConfined(confine, to);
+    } catch (err) {
+      // the parent was swapped during the write: remove the file only if `to` still is the inode written, inside the building
+      const now = await lstat(to).catch(() => null);
+      const inside = await assertParentConfined(confine, to).then(() => true, () => false);
+      if (inside && now && now.ino === written.ino && now.dev === written.dev) await rm(to, { force: true });
+      throw err;
+    }
+  } finally {
+    await src.close();
+  }
 }
 
 /**
@@ -339,7 +389,7 @@ async function copyRegularFile(projectRoot: string, from: string, to: string): P
  * special file) anywhere inside `from` is refused before anything is written, so no copy keeps a link a later write
  * could follow out of the project (round 2, review #1).
  */
-async function copyRegularTree(projectRoot: string, from: string, to: string): Promise<void> {
+async function copyRegularTree(projectRoot: string, confine: string, from: string, to: string): Promise<void> {
   const rel = (path: string) => path.slice(resolve(projectRoot).length + 1);
   const dirs: string[] = [];
   const files: string[] = [];
@@ -354,7 +404,7 @@ async function copyRegularTree(projectRoot: string, from: string, to: string): P
   await walk('');
   await mkdir(to);
   for (const d of dirs) await mkdir(join(to, d));
-  for (const f of files) await copyRegularFile(projectRoot, join(from, f), join(to, f));
+  for (const f of files) await copyRegularFile(projectRoot, confine, join(from, f), join(to, f));
 }
 
 /**
@@ -444,7 +494,9 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
   await assertNoSymlink(projectRoot, join(dir, step), join(dir, 'building.json'));
   const tmp = await mkdtemp(join(dir, `.${step}-`));
   const out = join(tmp, 'out');
+  let keepTmp = false;
   try {
+    await assertParentConfined(dir, out);
     let stdout: string;
     try {
       stdout = (await execTree(install.python, ['-I', '-c', JOBCLI, install.pkg, '--json', COMMANDS[step], spec, out, ...args], { cwd: projectRoot, timeout: timeoutMs, maxBuffer: 4 << 20 })).stdout;
@@ -453,7 +505,14 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
       if (e.code === 1 && e.stdout?.trim()) stdout = e.stdout;
       else {
         const message = `PixelForge ${COMMANDS[step]} failed: ${String(e.stderr ?? '').trim().split('\n').slice(-1)[0] || e.message}`;
-        throw survivingWorker(err, message) ?? new PixelStudioRefusal(message, 409);
+        const surviving = survivingWorker(err, message);
+        if (surviving) {
+          // the worker may still write there: the temporary output goes only once a stop is confirmed (round 3, R2-3)
+          keepTmp = true;
+          void surviving.stopped.then(() => rm(tmp, { recursive: true, force: true })).catch(() => {});
+          throw surviving;
+        }
+        throw new PixelStudioRefusal(message, 409);
       }
     }
     let parsed: unknown;
@@ -478,7 +537,7 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
     await writeMeta(dir, meta);
     return { meta, dir };
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    if (!keepTmp) await rm(tmp, { recursive: true, force: true });
   }
 }
 
@@ -663,11 +722,12 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
         throw new PixelStudioRefusal(`this PixelForge export wrote no production paint mask (${id}.paint-mask.png); update PixelForge (pixel-studio PS-13) — the cockpit never rebuilds the mask from guide colours`, 409);
       }
       await mkdir(join(dir, 'paint')).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
-      await copyRegularFile(projectRoot, join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
-      await copyRegularFile(projectRoot, join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
+      await copyRegularFile(projectRoot, dir, join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
+      await copyRegularFile(projectRoot, dir, join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
       arg = { target, base: join(dir, 'paint', 'reference-base.png'), paintMask: join(dir, 'paint', 'reference-mask.png') };
     }
     const uploads = await writableUploadsDir(projectRoot);
+    await assertParentConfined(join(await realpath(projectRoot), 'assets'), join(uploads, 'x'));
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
     const prefix = `b${stamp}${Math.random().toString(36).slice(2, 6)}`;
     const parsed = tilesSchema.safeParse(await worker(install, projectRoot, 'tiles', { ...arg, outDir: uploads, max: PAINT_TILE_MAX, prefix }));
@@ -773,13 +833,14 @@ async function composePaint(install: PixelForgeInstall, projectRoot: string, nam
       const facesOut = join(painted, 'faces');
       await rm(facesOut, { recursive: true, force: true });
       // no symlink survives into painted/faces: the compose worker writes faces.png there (round 2, review #1)
-      await copyRegularTree(projectRoot, join(dir, 'faces'), facesOut);
+      await copyRegularTree(projectRoot, dir, join(dir, 'faces'), facesOut);
       base = join(dir, 'faces', 'faces.png');
       file = join(facesOut, 'faces.png');
     } else {
       base = join(dir, 'paint', 'reference-base.png');
       file = join(painted, 'reference.png');
     }
+    await assertParentConfined(dir, file);
     const result = z.object({ composed: z.number() }).passthrough().parse(await worker(install, projectRoot, 'compose', { base, tiles, out: file }));
     paint.composed = result.composed;
     if (result.composed > 0) {

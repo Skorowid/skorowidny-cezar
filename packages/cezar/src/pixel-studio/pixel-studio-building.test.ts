@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBui
 import { execTree, jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
 import {
   BUILDING_WORKER,
+  buildingFsHooks,
   PAINT_TILE_MAX,
   buildingDir,
   buildingsDir,
@@ -93,7 +94,10 @@ describe('building3d server module', () => {
     ].join('\n'));
     chmodSync(install.python, 0o755);
   });
-  afterEach(() => rmSync(base, { recursive: true, force: true }));
+  afterEach(() => {
+    for (const k of Object.keys(buildingFsHooks)) delete (buildingFsHooks as Record<string, unknown>)[k];
+    rmSync(base, { recursive: true, force: true });
+  });
 
   const answer = (cmd: string, json: unknown, exit = 0) => {
     writeFileSync(join(forge, `${cmd}.out`), `${JSON.stringify(json)}\n`);
@@ -496,6 +500,75 @@ describe('building3d server module', () => {
     await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.not.stringMatching(/slot stays closed/) });
     await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).resolves.toBeTruthy();
   }, 20_000);
+
+  // round 3, R2-3: the temporary output of a step whose worker survived a stop goes only after the stop is confirmed
+  it('keeps a step\'s temporary output while its worker has not stopped and removes it once stop is confirmed', async () => {
+    const stubborn = stubbornStop(0);
+    vi.mocked(execTree).mockImplementationOnce(async (_file, argv) => {
+      const out = (argv as string[])[7]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, 'partial.png'), 'PARTIAL');
+      throw Object.assign(new Error('python timed out after 1 ms'), { stdout: '', stderr: '', stopped: false, stop: stubborn.stop });
+    });
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409 });
+    await tick();
+    const dir = buildingDir(repo, 'twb');
+    expect(readdirSync(dir).filter((n) => n.startsWith('.guide-'))).toHaveLength(1);
+    stubborn.confirm();
+    await tick();
+    expect(readdirSync(dir).filter((n) => n.startsWith('.guide-'))).toHaveLength(0);
+  });
+
+  async function exportedBuilding() {
+    answer('building-export', { id: 'TW-B', ok: true, qa: { ok: true } });
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    const dir = buildingDir(repo, 'twb');
+    writeFileSync(join(dir, 'export', 'TW-B.reference.png'), 'PNG');
+    writeFileSync(join(dir, 'export', 'TW-B.paint-mask.png'), 'MASK');
+    return dir;
+  }
+
+  // round 3, R2-1: replacement DURING the copy (after the lstat / before the destination check) is refused too
+  it('refuses a source swapped for a symlink after its lstat; the outside file is untouched', async () => {
+    const dir = await exportedBuilding();
+    const victim = join(base, 'secret.png');
+    writeFileSync(victim, 'SECRET');
+    buildingFsHooks.afterSourceCheck = (from) => {
+      if (!from.endsWith('TW-B.reference.png')) return;
+      rmSync(from);
+      symlinkSync(victim, from);
+    };
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink in a building path: assets\/buildings\/twb\/export\/TW-B\.reference\.png/) });
+    expect(existsSync(join(dir, 'paint', 'reference-base.png'))).toBe(false);
+    expect(readFileSync(victim, 'utf8')).toBe('SECRET');
+  });
+
+  it('refuses a destination parent swapped for a symlink before the write; the outside directory stays empty', async () => {
+    const dir = await exportedBuilding();
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    buildingFsHooks.beforeDestCheck = (to) => {
+      if (!to.endsWith('reference-base.png')) return;
+      rmSync(join(dir, 'paint'), { recursive: true, force: true });
+      symlinkSync(outside, join(dir, 'paint'));
+    };
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('fails when the destination parent is swapped right after the write (the window that stays open), without deleting outside', async () => {
+    const dir = await exportedBuilding();
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'reference-base.png'), 'OUTSIDE');
+    buildingFsHooks.afterWrite = (to) => {
+      if (!to.endsWith('reference-base.png')) return;
+      renameSync(join(dir, 'paint'), join(dir, 'paint-moved'));
+      symlinkSync(outside, join(dir, 'paint'));
+    };
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readFileSync(join(outside, 'reference-base.png'), 'utf8')).toBe('OUTSIDE');
+  });
 
   it('says what each face is in the paint prompt', () => {
     expect(paintPrompt('roof')).toMatch(/roof deck seen from above/);
