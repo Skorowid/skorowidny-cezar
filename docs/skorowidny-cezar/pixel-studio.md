@@ -184,8 +184,8 @@ adds no building rules of its own.
 
 - **#1 symlink inside a copied tree**: composing the faces paint no longer copies `faces/` with a recursive `cp`
   (which kept links): `copyRegularTree` refuses the whole copy (400 "symlink in a building path: …") when `faces/`
-  or anything inside it is a symlink or special file, before anything is written; files are copied with
-  `COPYFILE_EXCL`. The export's `<id>.reference.png` / `<id>.paint-mask.png` copies into `paint/` follow the same rule
+  or anything inside it is a symlink or special file, before anything is written; each file is created with
+  `open` (`O_CREAT|O_EXCL|O_NOFOLLOW`) and written through the handle. The export's `<id>.reference.png` / `<id>.paint-mask.png` copies into `paint/` follow the same rule
   (regular source files only, exclusive create). Tests: an outside PNG linked as `faces/faces.png`, as
   `faces/masks/*.png` and as the whole `faces/` stays byte-identical.
 - **#2 a stop that did not finish**: `execTree` and `startJobTracked` failures carry `stopped` (the stop's result) and
@@ -221,7 +221,7 @@ adds no building rules of its own.
   which detects but does not prevent a creation made through a swapped ancestor.
 - **Round 5 (R4-1): temporary-directory cleanup.** Both recursive removals of a step's temporary directory (the
   `finally` path and the deferred removal once a surviving worker's stop is confirmed, which keeps the R2-3 rule)
-  run the same parent check immediately before, and additionally compare the path with what `mkdtemp` created
+  run the same parent check first, then (awaited `lstat` and `realpath`, before the `rm`) compare the path with what `mkdtemp` created
   (remembered real path, and dev/ino, not a symlink). If the check fails or the directory is no longer the created
   one, nothing is removed and a warning is logged; a vanished directory is ignored. The check and the removal
   are still two separate steps (see below).
