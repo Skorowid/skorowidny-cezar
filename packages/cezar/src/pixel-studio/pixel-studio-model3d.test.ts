@@ -9,6 +9,7 @@ import {
   fitPixelModel,
   listPixelModelTemplates,
   parsePixelModelTemplates,
+  execTree,
   readJob,
   startJob,
   uploadsDir,
@@ -198,6 +199,33 @@ describe('model3d server module', () => {
     expect(() => process.kill(pid, 0)).toThrow();
     expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
   }, 10_000);
+
+  // Codex review B1: PixelForge -> node renderer -> Chromium. Grandchildren (one in its own session, like a browser)
+  // that ignore SIGTERM must still be gone when the 409 arrives.
+  const treeWorker = 'trap "" TERM; sleep 30 & echo $! > g1.pid; setsid sleep 30 & echo $! > g2.pid; echo $$ > worker.pid; wait';
+  const pids = () => ['worker.pid', 'g1.pid', 'g2.pid'].map((f) => Number(readFileSync(join(forge, f), 'utf8')));
+  const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+  it('stops the whole worker tree on a create timeout, also SIGTERM-ignoring and setsid grandchildren (review B1)', async () => {
+    fakePython(treeWorker);
+    const input = createPixelJobInputSchema.parse({ tool: 'model3d', template: 'sedan', anchors: anchors() });
+    await expect(startJob(install, repo, input, 500)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/worker was stopped/) });
+    const all = pids();
+    expect(all.every((pid) => pid > 0)).toBe(true);
+    expect(all.filter(isAlive)).toEqual([]);
+    expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
+  }, 20_000);
+
+  it('execTree stops the whole tree on timeout and keeps stdout/stderr (review B1)', async () => {
+    fakePython(`echo partial; echo oops >&2; ${treeWorker}`);
+    const err = await execTree(install.python, [], { cwd: forge, timeout: 500, maxBuffer: 1 << 20 }).catch((e) => e);
+    expect(err).toMatchObject({ message: expect.stringMatching(/timed out/), stdout: 'partial\n', stderr: 'oops\n' });
+    expect(pids().filter(isAlive)).toEqual([]);
+    fakePython('echo ok');
+    await expect(execTree(install.python, [], { cwd: forge, timeout: 5_000, maxBuffer: 1 << 20 })).resolves.toEqual({ stdout: 'ok\n', stderr: '' });
+    fakePython('echo bad >&2; exit 3');
+    await expect(execTree(install.python, [], { cwd: forge, timeout: 5_000, maxBuffer: 1 << 20 })).rejects.toMatchObject({ code: 3, stderr: 'bad\n' });
+  }, 20_000);
 });
 
 // Opt in: a PixelForge checkout with model3d (`PIXELFORGE_TEST_PKG=<checkout>/tools/pixelforge`): real templates and a

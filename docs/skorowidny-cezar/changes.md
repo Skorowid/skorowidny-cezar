@@ -1,5 +1,19 @@
 # skorowidny-cezar changes
 
+## 2026-12-01 — Pixel Studio: timeouts stop the whole PixelForge process tree (Codex review B1)
+
+- `startJob` spawns the worker in its own process group; on the create timeout `stopProcessTree` sends SIGTERM to the
+  group and to every descendant found in `/proc` (also ones in another session, like Chromium), waits 5 s, then SIGKILL,
+  and only then answers 409. The message says whether the tree was confirmed stopped.
+- The other PixelForge calls (`process`/`collect`, export, `styles list`, `model3d templates`, `model3d fit`) use
+  `execTree`, the same group + tree stop on timeout, with execFile-like `stdout`/`stderr` on errors. Only `git` still uses
+  execFile.
+- Tests (`pixel-studio-model3d.test.ts`): a worker that ignores SIGTERM and starts a grandchild plus a `setsid` grandchild;
+  after the 409 / execTree timeout none of the three PIDs is alive; anchors temp files are gone.
+- Verification: `npm run typecheck` PASS; `vitest run src/pixel-studio` 47 passed with `PIXELFORGE_TEST_PKG` = a clean
+  `git archive` of PixelArt `main` `e4bbfce87` `tools/pixelforge` (model3d + style profiles; this is the PixelForge
+  version to install against; `8f6667f9f` below was the pre-merge candidate with the same PixelForge files for model3d).
+
 ## 2026-12-01 — Pixel Studio: Style + "Model 3D -> klatki", review fixes N1–N5 (D-206)
 
 Branch `feat/pixel-studio-model3d` (Style select `68709e5a`, model3d tool `0e66b680`, these fixes on top). Review:

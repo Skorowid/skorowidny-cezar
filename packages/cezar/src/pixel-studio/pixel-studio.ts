@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, openSync, closeSync, statSync, accessSync, constants } from 'node:fs';
+import { existsSync, openSync, closeSync, statSync, accessSync, constants, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -449,6 +449,94 @@ export interface StartedJob {
   status: PixelJob['status'];
 }
 
+
+/** Linux: every live descendant of `root` (any process group or session), read from /proc. Empty elsewhere. */
+export function descendantPids(root: number): number[] {
+  let entries: string[];
+  try { entries = readdirSync('/proc'); } catch { return []; }
+  const children = new Map<number, number[]>();
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      const list = children.get(ppid) ?? [];
+      list.push(Number(name));
+      children.set(ppid, list);
+    } catch { /* process ended while scanning */ }
+  }
+  const out: number[] = [];
+  const queue = [root];
+  while (queue.length) for (const pid of children.get(queue.shift()!) ?? []) { out.push(pid); queue.push(pid); }
+  return out;
+}
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const signal = (pid: number, sig: NodeJS.Signals) => { try { process.kill(pid, sig); } catch { /* already gone */ } };
+
+/**
+ * Stop a worker and everything it started (Codex review B1): SIGTERM to its process group and to every descendant
+ * found in /proc (Chromium may run in its own group), wait up to `graceMs`, then SIGKILL what is left and wait again.
+ * Resolves true when no process of the tree is alive any more.
+ */
+export async function stopProcessTree(child: { pid?: number }, graceMs = 5_000): Promise<boolean> {
+  const pid = child.pid;
+  if (!pid) return true;
+  const tree = () => [pid, ...descendantPids(pid)];
+  let known = tree();
+  const send = (sig: NodeJS.Signals) => { signal(-pid, sig); for (const p of known) signal(p, sig); };
+  const waitGone = async (ms: number) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      known = [...new Set([...known, ...tree()])];
+      if (!known.some(alive)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !known.some(alive);
+  };
+  send('SIGTERM');
+  if (await waitGone(graceMs)) return true;
+  send('SIGKILL');
+  return waitGone(2_000);
+}
+
+/**
+ * execFile for PixelForge commands that can start renderers (node -> Chromium): the command runs in its own process
+ * group and, on timeout, its whole tree is stopped before the promise rejects (Codex review B1). The rejection carries
+ * `stdout`/`stderr` like execFile's.
+ */
+export function execTree(file: string, args: string[], opts: { cwd: string; timeout: number; maxBuffer: number }): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(file, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let stdout = '';
+    let stderr = '';
+    let failure: Error | null = null;
+    const fail = (message: string) => {
+      if (failure) return;
+      failure = Object.assign(new Error(message), { stdout, stderr });
+      clearTimeout(timer);
+      void stopProcessTree(child).then(() => reject(failure));
+    };
+    const timer = setTimeout(() => fail(`${file} timed out after ${opts.timeout} ms`), opts.timeout);
+    const take = (which: 'stdout' | 'stderr') => (chunk: Buffer) => {
+      if (which === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8');
+      if (stdout.length + stderr.length > opts.maxBuffer) fail(`${file} output exceeded ${opts.maxBuffer} bytes`);
+    };
+    child.stdout?.on('data', take('stdout'));
+    child.stderr?.on('data', take('stderr'));
+    child.on('error', (err) => { if (!failure) { failure = Object.assign(err, { stdout, stderr }); clearTimeout(timer); reject(failure); } });
+    child.on('close', (code, sig) => {
+      if (failure) return;
+      clearTimeout(timer);
+      if (code === 0) resolveRun({ stdout, stderr });
+      else {
+        failure = Object.assign(new Error(`${file} exited with ${code ?? sig}`), { stdout, stderr, code });
+        reject(failure);
+      }
+    });
+  });
+}
+
 /**
  * Start a job: the worker prints {jobId, status} as soon as the job exists, then keeps generating
  * in the background (Codex takes 1–3 minutes per step). Its output goes to `<jobs>/worker.log`.
@@ -479,15 +567,22 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     const child = spawn(install.python, ['-I', '-c', WORKER, install.pkg, 'create', root, JSON.stringify(arg)], {
       cwd: projectRoot,
       stdio: ['ignore', 'pipe', logFd],
-      detached: false,
+      // own process group, so a timeout can stop the whole tree (PixelForge -> node renderer -> Chromium; Codex review B1)
+      detached: true,
     });
     const first = await new Promise<string>((resolveLine, reject) => {
       let buf = '';
+      let stopping = false;
       // model3d fits and renders every frame before the job exists (no image_gen yet). On timeout the
       // worker is stopped so no job appears after the 409 (review N2); a half-created one may remain.
       const timer = setTimeout(() => {
-        child.kill('SIGTERM');
-        reject(new PixelStudioRefusal('PixelForge did not create the job in time; the worker was stopped. Refresh the Library: a partly created job may be listed as failed', 409));
+        stopping = true;
+        void stopProcessTree(child).then((stopped) => reject(new PixelStudioRefusal(
+          stopped
+            ? 'PixelForge did not create the job in time; the worker was stopped. Refresh the Library: a partly created job may be listed as failed'
+            : 'PixelForge did not create the job in time; stopping the worker did not finish - check running processes. Refresh the Library',
+          409,
+        )));
       }, timeoutMs ?? (input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000));
       child.stdout?.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
@@ -499,7 +594,7 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
       });
       child.on('exit', (code) => {
         clearTimeout(timer);
-        if (!buf.includes('\n')) reject(new PixelStudioRefusal(`PixelForge exited with ${code}; see assets/jobs/worker.log`, 409));
+        if (!stopping && !buf.includes('\n')) reject(new PixelStudioRefusal(`PixelForge exited with ${code}; see assets/jobs/worker.log`, 409));
       });
     });
     child.unref();
@@ -518,7 +613,7 @@ export const MODEL3D_CREATE_MS = 300_000;
 export async function runWorker(install: PixelForgeInstall, projectRoot: string, mode: 'process' | 'collect', jobId: string): Promise<PixelJob> {
   const dir = jobDirFor(projectRoot, jobId);
   try {
-    await execFileP(install.python, ['-I', '-c', WORKER, install.pkg, mode, jobsDir(projectRoot), JSON.stringify({ jobId, queue: join(projectRoot, 'gpu-queue') })], {
+    await execTree(install.python, ['-I', '-c', WORKER, install.pkg, mode, jobsDir(projectRoot), JSON.stringify({ jobId, queue: join(projectRoot, 'gpu-queue') })], {
       cwd: projectRoot,
       timeout: 300_000,
       maxBuffer: 1 << 20,
@@ -556,7 +651,7 @@ export async function exportPixelJob(install: PixelForgeInstall, projectRoot: st
   await rejectSymlinks(out);
   try {
     const code = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge"; runpy.run_module("pixelforge", run_name="__main__")';
-    const result = await execFileP(install.python, ['-I', '-c', code, install.pkg, '--json', 'export', format, dir, out], { cwd: projectRoot, timeout: 300_000, maxBuffer: 1 << 20 });
+    const result = await execTree(install.python, ['-I', '-c', code, install.pkg, '--json', 'export', format, dir, out], { cwd: projectRoot, timeout: 300_000, maxBuffer: 1 << 20 });
     const paths = z.record(z.string(), z.string()).parse(JSON.parse(result.stdout));
     for (const path of Object.values(paths)) {
       const actual = await realpath(path);
@@ -630,7 +725,7 @@ export function listPixelStyles(install: PixelForgeInstall | null, projectRoot: 
   const listing = (async (): Promise<PixelStyleListing> => {
     try {
       const code = 'import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); sys.argv[0] = "pixelforge.jobcli"; runpy.run_module("pixelforge.jobcli", run_name="__main__")';
-      const result = await execFileP(install.python, ['-I', '-c', code, install.pkg, '--json', 'styles', 'list'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
+      const result = await execTree(install.python, ['-I', '-c', code, install.pkg, '--json', 'styles', 'list'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
       return parsePixelStyleList(JSON.parse(result.stdout));
     } catch (err) {
       const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
@@ -735,7 +830,7 @@ export function listPixelModelTemplates(install: PixelForgeInstall | null, proje
   if (hit && Date.now() - hit.at < TEMPLATE_CACHE_MS) return hit.listing;
   const listing = (async (): Promise<PixelModelTemplateList> => {
     try {
-      const result = await execFileP(install.python, ['-I', '-c', JOBCLI, install.pkg, '--json', 'model3d', 'templates'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
+      const result = await execTree(install.python, ['-I', '-c', JOBCLI, install.pkg, '--json', 'model3d', 'templates'], { cwd: projectRoot, timeout: 30_000, maxBuffer: 4 << 20 });
       return parsePixelModelTemplates(JSON.parse(result.stdout));
     } catch (err) {
       const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
@@ -792,7 +887,7 @@ async function fitOnce(install: PixelForgeInstall, projectRoot: string, input: P
     const out = join(dir, 'out');
     const args = ['--json', 'model3d', 'fit', '--template', input.template, '--anchors', path, ...heroes.flatMap((h) => ['--hero', h]), ...(input.style ? ['--style', input.style] : []), '--out', out];
     try {
-      const result = await execFileP(install.python, ['-I', '-c', JOBCLI, install.pkg, ...args], { cwd: projectRoot, timeout: 120_000, maxBuffer: 4 << 20 });
+      const result = await execTree(install.python, ['-I', '-c', JOBCLI, install.pkg, ...args], { cwd: projectRoot, timeout: 120_000, maxBuffer: 4 << 20 });
       if (result.stdout.trim()) JSON.parse(result.stdout);
     } catch (err) {
       const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
