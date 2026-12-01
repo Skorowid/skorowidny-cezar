@@ -524,7 +524,8 @@ export async function stopProcessTree(child: { pid?: number }, mark?: string, gr
 /**
  * execFile for PixelForge commands that can start renderers (node -> Chromium): the command runs in its own process
  * group and, on timeout, its whole tree is stopped before the promise rejects (Codex review B1). The rejection carries
- * `stdout`/`stderr` like execFile's.
+ * `stdout`/`stderr` like execFile's; after a timeout or overflow also `stopped` (the stop's result) and `stop` (stops
+ * the same tree again), so a caller can keep a slot closed while processes survive (PS-13 review round 2).
  */
 export function execTree(file: string, args: string[], opts: { cwd: string; timeout: number; maxBuffer: number }): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
@@ -535,9 +536,9 @@ export function execTree(file: string, args: string[], opts: { cwd: string; time
     let failure: Error | null = null;
     const fail = (message: string) => {
       if (failure) return;
-      failure = Object.assign(new Error(message), { stdout, stderr });
+      failure = Object.assign(new Error(message), { stdout, stderr, stop: () => stopProcessTree(child, mark) });
       clearTimeout(timer);
-      void stopProcessTree(child, mark).then(() => reject(failure));
+      void stopProcessTree(child, mark).then((stopped) => reject(Object.assign(failure!, { stopped })));
     };
     const timer = setTimeout(() => fail(`${file} timed out after ${opts.timeout} ms`), opts.timeout);
     const take = (which: 'stdout' | 'stderr') => (chunk: Buffer) => {
@@ -617,12 +618,12 @@ export async function startJobTracked(install: PixelForgeInstall, projectRoot: s
       // worker is stopped so no job appears after the 409 (review N2); a half-created one may remain.
       const timer = setTimeout(() => {
         stopping = true;
-        void stopProcessTree(child, mark).then((stopped) => reject(new PixelStudioRefusal(
+        void stopProcessTree(child, mark).then((stopped) => reject(Object.assign(new PixelStudioRefusal(
           stopped
             ? 'PixelForge did not create the job in time; the worker was stopped. Refresh the Library: a partly created job may be listed as failed'
             : 'PixelForge did not create the job in time; stopping the worker did not finish - check running processes. Refresh the Library',
           409,
-        )));
+        ), { stopped, stop: () => stopProcessTree(child, mark) })));
       }, timeoutMs ?? (input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000));
       child.stdout?.on('data', (chunk: Buffer) => {
         // after the timeout fired the run is being stopped: a late job id must not turn the 409 into a success (review B2)

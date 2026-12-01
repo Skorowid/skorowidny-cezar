@@ -1,6 +1,6 @@
 # Pixel Studio — PixelForge pixel-art tools in cezar
 
-Author: Skorowid · Version 0.6 · 2026-12-01 · Status: "Budynek 3D -> sciany" (PS-13, D-250) on branch `feat/pixel-studio-building3d`, Codex review findings 1-4 fixed, awaiting re-review, not deployed (0.4: model3d, 0.3: style profiles, 0.2: all tools)
+Author: Skorowid · Version 0.6 · 2026-12-01 · Status: "Budynek 3D -> sciany" (PS-13, D-250) on branch `feat/pixel-studio-building3d`, Codex review findings 1-4 fixed, re-review round 2 fixes on `feat/pixel-studio-building3d-r2`, awaiting re-review, not deployed (0.4: model3d, 0.3: style profiles, 0.2: all tools)
 
 Requirements: repo `Skorowid/PixelArt_Skorowid_Games` — `docs/BRD.md` BR-04, `docs/frd/FRD-010-cezar-pixel-studio.md`, decisions D-003, D-008, D-020, D-021, T-003, T-006.
 
@@ -179,6 +179,20 @@ adds no building rules of its own.
 - **Known limit**: the export validates a painted faces sheet against its own fitted massing; paint the faces of the
   whole building (no part) whose tier heights equal the approved parts, else PixelForge refuses ("faces sheet does not
   match the massing") and the cockpit shows that message.
+
+### Round 2 fixes (Codex re-review of 04cbb363, technical decisions)
+
+- **#1 symlink inside a copied tree**: composing the faces paint no longer copies `faces/` with a recursive `cp`
+  (which kept links): `copyRegularTree` refuses the whole copy (400 "symlink in a building path: …") when `faces/`
+  or anything inside it is a symlink or special file, before anything is written; files are copied with
+  `COPYFILE_EXCL`. The export's `<id>.reference.png` / `<id>.paint-mask.png` copies into `paint/` follow the same rule
+  (regular source files only, exclusive create). Tests: an outside PNG linked as `faces/faces.png`, as
+  `faces/masks/*.png` and as the whole `faces/` stays byte-identical.
+- **#2 a stop that did not finish**: `execTree` and `startJobTracked` failures carry `stopped` (the stop's result) and
+  `stop`. A timed-out paint worker, job start, building step or tiles/compose worker whose stop reports surviving
+  processes keeps the project's building slot closed (409 "… a PixelForge/paint worker that did not stop is still
+  being stopped") and retries the stop every 10 s until it confirms no process is left; only then does the queue start
+  the next tile or the slot open. The tile says "stopping its worker did not finish" until then, never "stopped".
 
 ## Decision T-006 (technical)
 

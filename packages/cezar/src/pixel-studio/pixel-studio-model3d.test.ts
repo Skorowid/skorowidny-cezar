@@ -229,7 +229,8 @@ describe('model3d server module', () => {
   it('a job id printed after the timeout does not turn the 409 into a success (re-review B2)', async () => {
     fakePython(`trap 'echo "{\\"jobId\\":\\"late\\",\\"status\\":\\"queued\\"}"; sleep 0.3; exit 0' TERM; echo $$ > worker.pid; while :; do sleep 0.1; done`);
     const input = createPixelJobInputSchema.parse({ tool: 'model3d', template: 'sedan', anchors: anchors() });
-    await expect(startJob(install, repo, input, 500)).rejects.toMatchObject({ status: 409 });
+    // the refusal says whether the stop finished, and can stop the tree again (PS-13 round 2)
+    await expect(startJob(install, repo, input, 500)).rejects.toMatchObject({ status: 409, stopped: true, stop: expect.any(Function) });
     expect(isAlive(Number(readFileSync(join(forge, 'worker.pid'), 'utf8')))).toBe(false);
     expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
   }, 20_000);
@@ -237,8 +238,10 @@ describe('model3d server module', () => {
   it('execTree stops the whole tree on timeout and keeps stdout/stderr (review B1)', async () => {
     fakePython(`echo partial; echo oops >&2; ${treeWorker}`);
     const err = await execTree(install.python, [], { cwd: forge, timeout: 500, maxBuffer: 1 << 20 }).catch((e) => e);
-    expect(err).toMatchObject({ message: expect.stringMatching(/timed out/), stdout: 'partial\n', stderr: 'oops\n' });
+    expect(err).toMatchObject({ message: expect.stringMatching(/timed out/), stdout: 'partial\n', stderr: 'oops\n', stopped: true });
     expect(pids().filter(isAlive)).toEqual([]);
+    // the rejection can stop the same tree again (PS-13 round 2): nothing is left, so it reports true
+    await expect(err.stop()).resolves.toBe(true);
     fakePython('echo ok');
     await expect(execTree(install.python, [], { cwd: forge, timeout: 5_000, maxBuffer: 1 << 20 })).resolves.toEqual({ stdout: 'ok\n', stderr: '' });
     fakePython('echo bad >&2; exit 3');

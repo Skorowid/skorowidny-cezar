@@ -1,5 +1,5 @@
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type {
@@ -257,13 +257,53 @@ function acquire(projectRoot: string, what: string): () => void {
   return () => running.delete(key);
 }
 
+/** How long the slot waits between stop attempts on a worker tree that survived a stop (round 2, review #2). */
+export const STOP_RETRY_MS = 10_000;
+
+/**
+ * A PixelForge worker that timed out and whose process tree a stop did not end: `stopped` settles only once a later
+ * stop confirms no process is left. Whoever holds the building slot keeps it until then (round 2, review #2).
+ */
+export class WorkerStillRunning extends PixelStudioRefusal {
+  constructor(message: string, readonly stopped: Promise<void>) {
+    super(message, 409);
+  }
+}
+
+/** Repeats `stop` until it reports no process left (a throwing stop counts as not stopped). */
+export async function untilStopped(stop: () => Promise<boolean>, retryMs = STOP_RETRY_MS): Promise<void> {
+  for (;;) {
+    if (await stop().catch(() => false)) return;
+    await new Promise((r) => setTimeout(r, retryMs));
+  }
+}
+
+/** A failed run's error as the slot sees it: an execTree/startJobTracked failure whose stop left processes alive. */
+function survivingWorker(err: unknown, message: string): WorkerStillRunning | null {
+  if (err instanceof WorkerStillRunning) return err;
+  const e = err as { stopped?: unknown; stop?: unknown } | null;
+  if (e?.stopped !== false || typeof e.stop !== 'function') return null;
+  return new WorkerStillRunning(`${message}; stopping its worker did not finish, the building slot stays closed until it has stopped`, untilStopped(e.stop as () => Promise<boolean>));
+}
+
+/** Release the slot now, or — after a worker that did not stop — only once it has stopped, saying so meanwhile. */
+function releaseAfter(projectRoot: string, what: string, release: () => void, err: unknown): void {
+  if (!(err instanceof WorkerStillRunning)) return release();
+  running.set(resolve(projectRoot), `${what}: a PixelForge worker that did not stop is still being stopped`);
+  void err.stopped.then(release);
+}
+
 async function exclusive<T>(projectRoot: string, what: string, run: () => Promise<T>): Promise<T> {
   const release = acquire(projectRoot, what);
+  let result: T;
   try {
-    return await run();
-  } finally {
-    release();
+    result = await run();
+  } catch (err) {
+    releaseAfter(projectRoot, what, release, err);
+    throw err;
   }
+  release();
+  return result;
 }
 
 /** Resolves when the project's paint queue (if any) has finished; for tests and shutdown. */
@@ -281,6 +321,40 @@ async function assertNoSymlink(projectRoot: string, ...paths: string[]): Promise
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
   }
+}
+
+/**
+ * Copy a regular file to `to`, never following a symlink at either end: the source must be a regular file (lstat), the
+ * target is removed and created exclusively, so a link planted there fails instead of being written through
+ * (round 2, review #1).
+ */
+async function copyRegularFile(projectRoot: string, from: string, to: string): Promise<void> {
+  if (!(await lstat(from)).isFile()) throw new PixelStudioRefusal(`not a regular file in a building path: ${from.slice(resolve(projectRoot).length + 1)}`, 400);
+  await rm(to, { force: true });
+  await copyFile(from, to, constants.COPYFILE_EXCL);
+}
+
+/**
+ * Copy a directory tree into a fresh `to` with real directories and regular files only: a symlink (or any other
+ * special file) anywhere inside `from` is refused before anything is written, so no copy keeps a link a later write
+ * could follow out of the project (round 2, review #1).
+ */
+async function copyRegularTree(projectRoot: string, from: string, to: string): Promise<void> {
+  const rel = (path: string) => path.slice(resolve(projectRoot).length + 1);
+  const dirs: string[] = [];
+  const files: string[] = [];
+  const walk = async (sub: string) => {
+    for (const entry of await readdir(join(from, sub), { withFileTypes: true })) {
+      const path = sub ? join(sub, entry.name) : entry.name;
+      if (entry.isDirectory()) { dirs.push(path); await walk(path); } else if (entry.isFile()) files.push(path);
+      else throw new PixelStudioRefusal(`${entry.isSymbolicLink() ? 'symlink' : 'special file'} in a building path: ${rel(join(from, path))}`, 400);
+    }
+  };
+  await assertNoSymlink(projectRoot, from);
+  await walk('');
+  await mkdir(to);
+  for (const d of dirs) await mkdir(join(to, d));
+  for (const f of files) await copyRegularFile(projectRoot, join(from, f), join(to, f));
 }
 
 /**
@@ -377,7 +451,10 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
     } catch (err) {
       const e = err as { code?: unknown; stdout?: string; stderr?: string; message?: string };
       if (e.code === 1 && e.stdout?.trim()) stdout = e.stdout;
-      else throw new PixelStudioRefusal(`PixelForge ${COMMANDS[step]} failed: ${String(e.stderr ?? '').trim().split('\n').slice(-1)[0] || e.message}`, 409);
+      else {
+        const message = `PixelForge ${COMMANDS[step]} failed: ${String(e.stderr ?? '').trim().split('\n').slice(-1)[0] || e.message}`;
+        throw survivingWorker(err, message) ?? new PixelStudioRefusal(message, 409);
+      }
     }
     let parsed: unknown;
     try {
@@ -521,7 +598,8 @@ async function worker(install: PixelForgeInstall, projectRoot: string, mode: 'ti
     return JSON.parse(stdout.trim().split('\n').slice(-1)[0] ?? '');
   } catch (err) {
     const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
-    throw new PixelStudioRefusal(`PixelForge building ${mode} failed: ${stderr || (err as Error).message}`, 409);
+    const message = `PixelForge building ${mode} failed: ${stderr || (err as Error).message}`;
+    throw survivingWorker(err, message) ?? new PixelStudioRefusal(message, 409);
   }
 }
 
@@ -549,6 +627,8 @@ export interface PaintOptions {
   /** Starts one job and tracks its worker; tests inject a stand-in. */
   start?: (input: Parameters<typeof startJobTracked>[2] & Record<string, unknown>) => Promise<TrackedJob>;
   jobMaxMs?: number;
+  /** Pause between stop attempts on a worker that survived a stop (default `STOP_RETRY_MS`). */
+  stopRetryMs?: number;
 }
 
 /**
@@ -559,7 +639,8 @@ export interface PaintOptions {
  * ends, so no other building run or paint overlaps it (review #2). Replaces an earlier paint of the same target.
  */
 export async function paintBuilding(install: PixelForgeInstall, projectRoot: string, input: PixelBuildingPaintInput, style: PixelStyle, opts: PaintOptions = {}): Promise<PixelBuilding> {
-  const release = acquire(projectRoot, `painting ${input.building}`);
+  const what = `painting ${input.building}`;
+  const release = acquire(projectRoot, what);
   let meta: Meta;
   let dir: string;
   let tiles: z.infer<typeof tilesSchema>;
@@ -582,8 +663,8 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
         throw new PixelStudioRefusal(`this PixelForge export wrote no production paint mask (${id}.paint-mask.png); update PixelForge (pixel-studio PS-13) — the cockpit never rebuilds the mask from guide colours`, 409);
       }
       await mkdir(join(dir, 'paint')).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
-      await cp(join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
-      await cp(join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
+      await copyRegularFile(projectRoot, join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
+      await copyRegularFile(projectRoot, join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
       arg = { target, base: join(dir, 'paint', 'reference-base.png'), paintMask: join(dir, 'paint', 'reference-mask.png') };
     }
     const uploads = await writableUploadsDir(projectRoot);
@@ -596,7 +677,7 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
     meta.paint[target] = { target, style: style.id, at: new Date().toISOString(), tiles: tiles.map((t) => ({ ...t, status: 'pending' as const })) };
     await writeMeta(dir, meta);
   } catch (err) {
-    release();
+    releaseAfter(projectRoot, what, release, err);
     throw err;
   }
   const key = resolve(projectRoot);
@@ -611,6 +692,16 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
 async function runPaintQueue(install: PixelForgeInstall, projectRoot: string, dir: string, input: PixelBuildingPaintInput, style: PixelStyle, opts: PaintOptions): Promise<void> {
   const start = opts.start ?? ((job: Parameters<typeof startJobTracked>[2]) => startJobTracked(install, projectRoot, job));
   const maxMs = opts.jobMaxMs ?? PAINT_JOB_MAX_MS;
+  const key = resolve(projectRoot);
+  const holder = running.get(key);
+  // a worker tree a stop did not end: the queue (and so the slot) waits until a retried stop confirms it is gone,
+  // and says so in the slot and in the tile — never "stopped" before it is (round 2, review #2)
+  const holdUntilStopped = async (i: number, stop: () => Promise<boolean>, what: string) => {
+    running.set(key, `${holder}: a paint worker that did not stop is still being stopped`);
+    await update(i, { error: `${what}; stopping its worker did not finish - the building slot stays closed until it has stopped` }).catch(() => {});
+    await untilStopped(stop, opts.stopRetryMs);
+    if (holder) running.set(key, holder);
+  };
   const update = async (i: number, patch: Partial<PixelBuildingPaint['tiles'][number]>) => {
     const meta = await readMeta(dir, input.building);
     const tile = meta.paint[input.target]?.tiles[i];
@@ -626,6 +717,11 @@ async function runPaintQueue(install: PixelForgeInstall, projectRoot: string, di
       job = await start(styleExplicitInput(createPixelJobInputSchema.parse(raw), raw, style));
     } catch (err) {
       await update(i, { status: 'failed', error: (err as Error).message.slice(0, 300) }).catch(() => {});
+      const e = err as { stopped?: unknown; stop?: unknown };
+      if (e.stopped === false && typeof e.stop === 'function') {
+        await holdUntilStopped(i, e.stop as () => Promise<boolean>, (err as Error).message.slice(0, 200));
+        await update(i, { error: `${(err as Error).message.slice(0, 200)}; its worker has now stopped` }).catch(() => {});
+      }
       continue;
     }
     await update(i, { jobId: job.jobId, status: job.status }).catch(() => {});
@@ -636,8 +732,9 @@ async function runPaintQueue(install: PixelForgeInstall, projectRoot: string, di
     ]);
     clearTimeout(timer);
     if (late) {
-      await job.stop();
-      await update(i, { error: `stopped after ${Math.round(maxMs / 60_000)} min` }).catch(() => {});
+      const limit = `${Math.round(maxMs / 60_000)} min`;
+      if (!(await job.stop().catch(() => false))) await holdUntilStopped(i, job.stop, `ran longer than ${limit}`);
+      await update(i, { error: `stopped after ${limit}` }).catch(() => {});
     }
   }
 }
@@ -675,7 +772,8 @@ async function composePaint(install: PixelForgeInstall, projectRoot: string, nam
       if (!existsSync(join(dir, 'faces', 'faces.json'))) continue;
       const facesOut = join(painted, 'faces');
       await rm(facesOut, { recursive: true, force: true });
-      await cp(join(dir, 'faces'), facesOut, { recursive: true });
+      // no symlink survives into painted/faces: the compose worker writes faces.png there (round 2, review #1)
+      await copyRegularTree(projectRoot, join(dir, 'faces'), facesOut);
       base = join(dir, 'faces', 'faces.png');
       file = join(facesOut, 'faces.png');
     } else {

@@ -2,9 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBuildingPaintInputSchema, pixelBuilding3dSchema, type PixelStyle } from '@open-mercato/cezar-contract';
-import { jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
+import { execTree, jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
 import {
   BUILDING_WORKER,
   PAINT_TILE_MAX,
@@ -25,6 +25,21 @@ import {
 } from './pixel-studio-building.ts';
 
 // Pixel Studio "Budynek 3D -> sciany" (PS-13, D-250; docs/skorowidny-cezar/pixel-studio.md). Author: Skorowid.
+
+// execTree runs for real unless a test makes one run fail with a stop that left processes alive (round 2, review #2)
+vi.mock('./pixel-studio.ts', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./pixel-studio.ts')>();
+  return { ...real, execTree: vi.fn(real.execTree) };
+});
+
+/** A stop the test controls: answers false `fails` times, then waits for `confirm()` and answers true. */
+function stubbornStop(fails: number) {
+  let calls = 0;
+  let confirm!: () => void;
+  const confirmed = new Promise<boolean>((r) => { confirm = () => r(true); });
+  return { stop: async () => (++calls <= fails ? false : confirmed), calls: () => calls, confirm: () => confirm() };
+}
+const tick = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 
 const style: PixelStyle = { id: 'brinkrunners-city-v0', name: 'City', defaults: {}, references: [], tools: {} };
 
@@ -318,6 +333,169 @@ describe('building3d server module', () => {
     expect(readFileSync(join(outside, 'building.json'), 'utf8')).toBe('OUTSIDE');
     expect(readdirSync(outside).sort()).toEqual(['building.json', 'guide']);
   });
+
+  // round 2, review #1: a symlink INSIDE the faces tree is never copied into painted/faces and written through
+  it('refuses a symlinked faces image when composing the paint; the outside PNG stays byte-identical', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    const victim = join(outside, 'victim.png');
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    writeFileSync(victim, bytes);
+    answer('building-faces', { faces: ['t0-roof'], roof_visible: { pass: true }, facade_colours_ok: true });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    writeFileSync(join(uploadsDir(repo), 'r.png'), 'PNG');
+    writeFileSync(join(uploadsDir(repo), 'r-m.png'), 'PNG');
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify([{ face: 't0-roof', kind: 'roof', rect: [0, 0, 4, 4], source: 'r.png', mask: 'r-m.png' }]));
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style);
+    await paintQueueIdle(repo);
+    const job = join(jobsDir(repo), 'e1');
+    writeFileSync(join(job, 'job.json'), readFileSync(join(job, 'job.json'), 'utf8').replace('"queued"', '"done"'));
+    writeFileSync(join(job, 'out', 'edited.png'), 'PNG');
+    const faces = join(buildingDir(repo, 'twb'), 'faces');
+    answer('building-export', { id: 'TW-B', ok: true, qa: { ok: true } });
+    // the composed image itself as a link out of the project
+    rmSync(join(faces, 'faces.png'), { force: true });
+    symlinkSync(victim, join(faces, 'faces.png'));
+    await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink in a building path: assets\/buildings\/twb\/faces\/faces\.png/) });
+    expect(readFileSync(victim)).toEqual(bytes);
+    expect(existsSync(join(forge, 'compose-arg.json'))).toBe(false);
+    // a link deeper in the tree (masks/) is refused the same way; nothing of painted/faces is left behind
+    rmSync(join(faces, 'faces.png'));
+    writeFileSync(join(faces, 'faces.png'), 'PNG');
+    symlinkSync(victim, join(faces, 'masks', 'evil.png'));
+    await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink in a building path: assets\/buildings\/twb\/faces\/masks\/evil\.png/) });
+    expect(existsSync(join(buildingDir(repo, 'twb'), 'painted', 'faces'))).toBe(false);
+    // the whole faces directory as a link (to a tree that looks like a faces sheet)
+    const outsideFaces = join(base, 'outside-faces');
+    mkdirSync(outsideFaces);
+    writeFileSync(join(outsideFaces, 'faces.json'), '{}');
+    writeFileSync(join(outsideFaces, 'faces.png'), bytes);
+    rmSync(faces, { recursive: true });
+    symlinkSync(outsideFaces, faces);
+    await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/symlink in a building path: assets\/buildings\/twb\/faces$/) });
+    expect(readFileSync(victim)).toEqual(bytes);
+    expect(readFileSync(join(outsideFaces, 'faces.png'))).toEqual(bytes);
+    expect(readdirSync(outside)).toEqual(['victim.png']);
+    // the slot is free after a refusal, and a clean tree composes as before
+    rmSync(faces);
+    answer('building-faces', { faces: ['t0-roof'], roof_visible: { pass: true }, facade_colours_ok: true });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify([{ face: 't0-roof', kind: 'roof', rect: [0, 0, 4, 4], source: 'r.png', mask: 'r-m.png' }]));
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style);
+    await paintQueueIdle(repo);
+    const job2 = join(jobsDir(repo), 'e2');
+    writeFileSync(join(job2, 'job.json'), readFileSync(join(job2, 'job.json'), 'utf8').replace('"queued"', '"done"'));
+    writeFileSync(join(job2, 'out', 'edited.png'), 'PNG');
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    expect(readFileSync(join(buildingDir(repo, 'twb'), 'painted', 'faces', 'faces.png'), 'utf8').trim()).toBe('PAINTED');
+    expect(readFileSync(victim)).toEqual(bytes);
+  }, 20_000);
+
+  it('refuses a symlinked export reference or mask as the paint source; the outside file is not copied in', async () => {
+    const victim = join(base, 'secret.png');
+    writeFileSync(victim, 'SECRET');
+    answer('building-export', { id: 'TW-B', ok: true, qa: { ok: true } });
+    await runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'] });
+    const dir = buildingDir(repo, 'twb');
+    symlinkSync(victim, join(dir, 'export', 'TW-B.reference.png'));
+    writeFileSync(join(dir, 'export', 'TW-B.paint-mask.png'), 'MASK');
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/not a regular file in a building path: assets\/buildings\/twb\/export\/TW-B\.reference\.png/) });
+    expect(existsSync(join(dir, 'paint', 'reference-base.png'))).toBe(false);
+    rmSync(join(dir, 'export', 'TW-B.reference.png'));
+    writeFileSync(join(dir, 'export', 'TW-B.reference.png'), 'PNG');
+    rmSync(join(dir, 'export', 'TW-B.paint-mask.png'));
+    symlinkSync(victim, join(dir, 'export', 'TW-B.paint-mask.png'));
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/TW-B\.paint-mask\.png/) });
+    expect(existsSync(join(dir, 'paint', 'reference-mask.png'))).toBe(false);
+    expect(readFileSync(victim, 'utf8')).toBe('SECRET');
+  });
+
+  // round 2, review #2: a stop that reports surviving processes keeps the slot closed until a retried stop confirms it
+  it('keeps the slot closed after a timed-out paint worker that did not stop, and moves on only once it has', async () => {
+    answer('building-faces', { faces: ['a', 'b'], roof_visible: { pass: true } });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    for (const n of ['a', 'b']) { writeFileSync(join(uploadsDir(repo), `${n}.png`), 'PNG'); writeFileSync(join(uploadsDir(repo), `${n}-m.png`), 'PNG'); }
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify(['a', 'b'].map((n) => ({ face: n, kind: 'side-w', rect: [0, 0, 4, 4], source: `${n}.png`, mask: `${n}-m.png` }))));
+    const log: string[] = [];
+    const stubborn = stubbornStop(2);
+    const start = async (input: Record<string, unknown>): Promise<TrackedJob> => {
+      const name = String(input.source).replace(/^upload:/, '').replace('.png', '');
+      log.push(`start ${name}`);
+      // a's worker never exits by itself and its first stops leave processes alive
+      if (name === 'a') return { jobId: 'j-a', status: 'queued', exited: new Promise<void>(() => {}), stop: async () => { log.push('stop a'); return stubborn.stop(); } };
+      return { jobId: `j-${name}`, status: 'queued', exited: Promise.resolve(), stop: async () => true };
+    };
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start, jobMaxMs: 100, stopRetryMs: 30 });
+    await tick(400);
+    // the failed stops are retried; b is NOT started while a's worker may still run
+    expect(log.filter((l) => l.startsWith('start'))).toEqual(['start a']);
+    expect(stubborn.calls()).toBe(3);
+    const a = (await readBuilding(repo, 'twb')).paint.faces!.tiles[0]!;
+    expect(a.error).toMatch(/ran longer than 0 min; stopping its worker did not finish - the building slot stays closed until it has stopped/);
+    expect(a.error).not.toMatch(/^stopped/);
+    // overlapping requests are refused, saying why
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/painting twb: a paint worker that did not stop is still being stopped/) });
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start })).rejects.toMatchObject({ status: 409 });
+    expect(existsSync(buildingDir(repo, 'other'))).toBe(false);
+    // the stop is confirmed: the queue goes on with b, then frees the slot
+    stubborn.confirm();
+    await paintQueueIdle(repo);
+    expect(log.filter((l) => l.startsWith('start'))).toEqual(['start a', 'start b']);
+    expect((await readBuilding(repo, 'twb')).paint.faces!.tiles.map((t) => [t.jobId, t.error ?? null])).toEqual([['j-a', 'stopped after 0 min'], ['j-b', null]]);
+    answer('building-guide', { qa: { pass: true } });
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).resolves.toBeTruthy();
+  }, 20_000);
+
+  it('keeps the slot closed after a job start whose timed-out worker did not stop', async () => {
+    answer('building-faces', { faces: ['a', 'b'], roof_visible: { pass: true } });
+    await runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' });
+    for (const n of ['a', 'b']) { writeFileSync(join(uploadsDir(repo), `${n}.png`), 'PNG'); writeFileSync(join(uploadsDir(repo), `${n}-m.png`), 'PNG'); }
+    writeFileSync(join(forge, 'tiles.out'), JSON.stringify(['a', 'b'].map((n) => ({ face: n, kind: 'side-w', rect: [0, 0, 4, 4], source: `${n}.png`, mask: `${n}-m.png` }))));
+    const stubborn = stubbornStop(0);
+    const started: string[] = [];
+    const start = async (input: Record<string, unknown>): Promise<TrackedJob> => {
+      const name = String(input.source).replace(/^upload:/, '').replace('.png', '');
+      started.push(name);
+      if (name === 'a') throw Object.assign(new Error('PixelForge did not create the job in time; stopping the worker did not finish'), { status: 409, stopped: false, stop: stubborn.stop });
+      return { jobId: `j-${name}`, status: 'queued', exited: Promise.resolve(), stop: async () => true };
+    };
+    await paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style, { start, stopRetryMs: 30 });
+    await tick(200);
+    expect(started).toEqual(['a']);
+    expect((await readBuilding(repo, 'twb')).paint.faces!.tiles[0]).toMatchObject({ status: 'failed', error: expect.stringMatching(/the building slot stays closed until it has stopped/) });
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/did not stop/) });
+    stubborn.confirm();
+    await paintQueueIdle(repo);
+    expect(started).toEqual(['a', 'b']);
+    expect((await readBuilding(repo, 'twb')).paint.faces!.tiles[0]!.error).toMatch(/its worker has now stopped$/);
+  }, 20_000);
+
+  it('keeps the slot closed after a building step or tiles worker that timed out and did not stop', async () => {
+    const stubborn = stubbornStop(0);
+    const stuck = () => Promise.reject(Object.assign(new Error('python timed out after 1 ms'), { stdout: '', stderr: '', stopped: false, stop: stubborn.stop }));
+    vi.mocked(execTree).mockImplementationOnce(stuck);
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/building-guide failed: python timed out.*slot stays closed until it has stopped/) });
+    await expect(runBuildingFaces(install, repo, { building: 'b', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/\(guide: a PixelForge worker that did not stop is still being stopped\)/) });
+    stubborn.confirm();
+    await tick();
+    answer('building-faces', { faces: ['a'], roof_visible: { pass: true } });
+    await expect(runBuildingFaces(install, repo, { building: 'twb', spec: 'tw-b' })).resolves.toMatchObject({ ok: true });
+    // the same for the tiles worker of a paint request
+    const again = stubbornStop(0);
+    vi.mocked(execTree).mockImplementationOnce(() => Promise.reject(Object.assign(new Error('python timed out after 1 ms'), { stdout: '', stderr: '', stopped: false, stop: again.stop })));
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'faces' }, style)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/building tiles failed.*slot stays closed/) });
+    await tick();
+    expect(again.calls()).toBe(1);
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/painting twb: a PixelForge worker that did not stop/) });
+    again.confirm();
+    await tick();
+    answer('building-guide', { qa: { pass: true } });
+    await expect(runBuildingGuide(install, repo, { building: 'other', spec: 'tw-b' })).resolves.toBeTruthy();
+    // a timeout whose stop DID finish frees the slot at once, as before
+    vi.mocked(execTree).mockImplementationOnce(() => Promise.reject(Object.assign(new Error('python timed out after 1 ms'), { stdout: '', stderr: '', stopped: true, stop: async () => true })));
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 409, message: expect.not.stringMatching(/slot stays closed/) });
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).resolves.toBeTruthy();
+  }, 20_000);
 
   it('says what each face is in the paint prompt', () => {
     expect(paintPrompt('roof')).toMatch(/roof deck seen from above/);
