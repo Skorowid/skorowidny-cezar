@@ -18,13 +18,13 @@ Non-building `execTree` callers were inspected at `pixel-studio.ts:660,698,772,8
 
 ## Verification
 
-- `git fetch origin`; verified `5118d430` parent is `04cbb363`. PixelForge `7da2eec` was exported with `git archive` into a temporary directory. Existing repository `node_modules` was linked; no software installed.
-- Isolated Node filesystem reproduction: printed `outside write: data` after replacing the destination parent with a link and performing an exclusive copy. This demonstrates the underlying race, not a fully orchestrated end-to-end attack.
-- `PIXELFORGE_TEST_PKG=<export> timeout 300 flock /tmp/brinkrunners-heavy.lock ./node_modules/.bin/vitest run packages/cezar/src/pixel-studio --maxWorkers=2`: waited more than three minutes for the shared lock, then interrupted (exit 130); no tests started and no total printed. A subsequent `timeout 10 flock -w 3 ...` exited 1 waiting for the lock, also with no test output.
-- `timeout 10 flock -w 3 /tmp/brinkrunners-heavy.lock npm run typecheck`: exit 1 acquiring the occupied lock; typecheck did not start, no total printed.
-- Restored the two old source files from `04cbb363` temporarily and attempted the same vitest command with `timeout 10 flock -w 3`: exit 1 acquiring the lock; no tests started and no total printed. Both sources were restored to `5118d430` immediately afterwards. Therefore the new tests have not been independently demonstrated to fail against old sources.
-- During these attempts another task held the shared lock running `district-walk.browser.mjs`; a build was also queued. No other task's process was stopped. These missing test results are a verification limitation and must be obtained when the lock becomes available.
+- `git fetch origin`; verified `5118d430` parent is `04cbb363`. PixelForge `7da2eec` was exported with `git archive` into a temporary directory. Existing dependencies were linked into the temporary worktree; no software installed. Workspace package links were directed at the reviewed worktree.
+- Isolated Node filesystem reproduction printed `outside write: data` after replacing the destination parent with a link and performing an exclusive copy. This demonstrates the underlying race, not a fully orchestrated end-to-end attack.
+- `PIXELFORGE_TEST_PKG=<export> timeout 900 flock /tmp/brinkrunners-heavy.lock ./node_modules/.bin/vitest run packages/cezar/src/pixel-studio --maxWorkers=2`: exit 0; printed `Test Files  4 passed (4)` and `Tests  69 passed (69)`.
+- With only the two source files restored from `04cbb363`, the same suite under `timeout 2400 flock` exited 1; printed `Test Files  2 failed | 2 passed (4)` and `Tests  7 failed | 62 passed (69)`. The five new building tests covering symlinks and unsuccessful stops all failed, as did two changed model3d tests checking stop metadata. Both sources were restored immediately afterwards.
+- `timeout 2400 flock /tmp/brinkrunners-heavy.lock npm run typecheck`: exit 0, including contract, client, server, web and release typechecks. The first attempt exited 1 because the existing dependency tree lacked `three` and `@types/three`; their already-installed copies at the declared `0.187.0` version were linked into the temporary worktree before the successful rerun.
+- An initial vitest attempt using the original repository's linked workspace packages produced `Test Files  4 failed (4)`, `Tests  19 failed | 30 passed (49)`, and `Errors  1 error`, due to stale workspace schemas. The successful run above used links to the reviewed worktree. Earlier lock waits did not run tests; no other task's process was stopped.
 
 ## Open questions
 
-None on the findings. The review is incomplete against its test acceptance criteria until the three blocked checks are rerun under the shared lock.
+None.
