@@ -162,7 +162,9 @@ async function readMeta(dir: string, name: string): Promise<Meta> {
 async function writeMeta(dir: string, meta: Meta): Promise<void> {
   meta.updated = new Date().toISOString();
   const tmp = join(dir, `.building.json.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+  await guardMutation(dir, tmp);
   await writeFile(tmp, `${JSON.stringify(meta, null, 2)}\n`);
+  await guardMutation(dir, join(dir, 'building.json'));
   await rename(tmp, join(dir, 'building.json'));
 }
 
@@ -332,6 +334,12 @@ export async function assertParentConfined(confine: string, path: string): Promi
   if (parent !== confine && !parent.startsWith(confine + sep)) throw new PixelStudioRefusal('a building path leaves the building directory', 400);
 }
 
+/** Run the test seam, then the parent confinement check: call this immediately before every path-based mutation (create, write, rename, remove). */
+async function guardMutation(confine: string, path: string): Promise<void> {
+  await buildingFsHooks.beforeDestCheck?.(path);
+  await assertParentConfined(confine, path);
+}
+
 /**
  * Copy a regular file to `to` without following a symlink at the source (O_NOFOLLOW, fstat on the handle, data read from
  * the handle) or at the destination (parent's realpath checked inside `confine` right before the write, file created
@@ -352,9 +360,8 @@ async function copyRegularFile(projectRoot: string, confine: string, from: strin
   try {
     if (!(await src.stat()).isFile()) throw new PixelStudioRefusal(`not a regular file in a building path: ${rel(from)}`, 400);
     const data = await src.readFile();
+    await guardMutation(confine, to);
     await rm(to, { force: true });
-    await buildingFsHooks.beforeDestCheck?.(to);
-    await assertParentConfined(confine, to);
     let dst;
     try {
       dst = await open(to, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
@@ -402,8 +409,12 @@ async function copyRegularTree(projectRoot: string, confine: string, from: strin
   };
   await assertNoSymlink(projectRoot, from);
   await walk('');
+  await guardMutation(confine, to);
   await mkdir(to);
-  for (const d of dirs) await mkdir(join(to, d));
+  for (const d of dirs) {
+    await guardMutation(confine, join(to, d));
+    await mkdir(join(to, d));
+  }
   for (const f of files) await copyRegularFile(projectRoot, confine, join(from, f), join(to, f));
 }
 
@@ -462,7 +473,7 @@ async function listFiles(dir: string, limit = 500): Promise<string[]> {
 }
 
 /** The contract JSON names its sources: project-relative paths, never this machine's absolute ones. */
-async function relativeSources(file: string, projectRoot: string): Promise<void> {
+async function relativeSources(file: string, projectRoot: string, confine: string): Promise<void> {
   let doc: { sources?: Array<{ path?: unknown }> };
   try {
     doc = JSON.parse(await readFile(file, 'utf8'));
@@ -474,6 +485,7 @@ async function relativeSources(file: string, projectRoot: string): Promise<void>
   for (const s of doc.sources) {
     if (typeof s?.path === 'string' && s.path.startsWith(root + sep)) s.path = s.path.slice(root.length + 1);
   }
+  await guardMutation(confine, file);
   await writeFile(file, `${JSON.stringify(doc, null, 1)}\n`);
 }
 
@@ -524,10 +536,12 @@ async function runStep(install: PixelForgeInstall, projectRoot: string, name: st
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new PixelStudioRefusal(`PixelForge ${COMMANDS[step]} answered an unexpected shape`, 409);
     if (!existsSync(out)) throw new PixelStudioRefusal(`PixelForge ${COMMANDS[step]} wrote no files`, 409);
     const result = relativize(parsed, out) as Record<string, unknown>;
-    if (step === 'export' && typeof result.id === 'string') await relativeSources(join(out, `${result.id}.json`), projectRoot);
+    if (step === 'export' && typeof result.id === 'string') await relativeSources(join(out, `${result.id}.json`), projectRoot, dir);
     const files = await listFiles(out);
     const target = join(dir, step);
+    await guardMutation(dir, target);
     await rm(target, { recursive: true, force: true });
+    await guardMutation(dir, target);
     await rename(out, target);
     const meta = await readMeta(dir, name);
     meta.steps[step] = { step, ok: stepOk(step, result), result, files, input, at: new Date().toISOString() };
@@ -721,6 +735,7 @@ export async function paintBuilding(install: PixelForgeInstall, projectRoot: str
       if (!existsSync(join(dir, 'export', `${id}.paint-mask.png`))) {
         throw new PixelStudioRefusal(`this PixelForge export wrote no production paint mask (${id}.paint-mask.png); update PixelForge (pixel-studio PS-13) — the cockpit never rebuilds the mask from guide colours`, 409);
       }
+      await guardMutation(dir, join(dir, 'paint'));
       await mkdir(join(dir, 'paint')).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
       await copyRegularFile(projectRoot, dir, join(dir, 'export', `${id}.reference.png`), join(dir, 'paint', 'reference-base.png'));
       await copyRegularFile(projectRoot, dir, join(dir, 'export', `${id}.paint-mask.png`), join(dir, 'paint', 'reference-mask.png'));
@@ -825,12 +840,14 @@ async function composePaint(install: PixelForgeInstall, projectRoot: string, nam
     }
     paint.composed = 0;
     if (!tiles.length) continue;
+    await guardMutation(dir, painted);
     await mkdir(painted).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err; });
     let base: string;
     let file: string;
     if (target === 'faces') {
       if (!existsSync(join(dir, 'faces', 'faces.json'))) continue;
       const facesOut = join(painted, 'faces');
+      await guardMutation(dir, facesOut);
       await rm(facesOut, { recursive: true, force: true });
       // no symlink survives into painted/faces: the compose worker writes faces.png there (round 2, review #1)
       await copyRegularTree(projectRoot, dir, join(dir, 'faces'), facesOut);

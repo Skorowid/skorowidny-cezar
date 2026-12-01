@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pixelBuildingExportInputSchema, pixelBuildingGuideInputSchema, pixelBuildingPaintInputSchema, pixelBuilding3dSchema, type PixelStyle } from '@open-mercato/cezar-contract';
 import { execTree, jobsDir, uploadsDir, type PixelForgeInstall, type TrackedJob } from './pixel-studio.ts';
@@ -86,7 +86,7 @@ describe('building3d server module', () => {
     writeFileSync(install.python, [
       '#!/bin/sh',
       `cd "${forge}"`,
-      'if [ "$5" = --json ]; then printf "%s\\n" "$@" | tail -n +6 > "args-$6.txt"; [ -f "$6.sleep" ] && sleep "$(cat "$6.sleep")"; mkdir -p "$8/masks"; echo PNG > "$8/$6.png"; echo PNG > "$8/masks/t0-roof.png"; echo "{}" > "$8/faces.json"; [ -f "$6.out" ] && sed "s#OUT#$8#g" "$6.out"; exit "$(cat "$6.exit" 2>/dev/null || echo 0)"; fi',
+      'if [ "$5" = --json ]; then printf "%s\\n" "$@" | tail -n +6 > "args-$6.txt"; [ -f "$6.sleep" ] && sleep "$(cat "$6.sleep")"; mkdir -p "$8/masks"; echo PNG > "$8/$6.png"; echo PNG > "$8/masks/t0-roof.png"; echo "{}" > "$8/faces.json"; [ -f "$6.file" ] && cp "$6.file" "$8/TW-B.json"; [ -f "$6.out" ] && sed "s#OUT#$8#g" "$6.out"; exit "$(cat "$6.exit" 2>/dev/null || echo 0)"; fi',
       'if [ "$5" = tiles ]; then printf "%s" "$6" > tiles-arg.json; cat tiles.out; exit 0; fi',
       'if [ "$5" = compose ]; then printf "%s" "$6" >> compose-arg.json; echo >> compose-arg.json; out=$(printf "%s" "$6" | sed -n \'s/.*"out":"\\([^"]*\\)".*/\\1/p\'); echo PAINTED > "$out"; echo \'{"composed":1,"skipped":[]}\'; exit 0; fi',
       'if [ "$5" = create ]; then n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; printf "%s" "$7" > "create-$n.json"; mkdir -p "$6/e$n/out"; printf \'{"schema":"pixelforge.job/1","id":"e%s","tool":"edit","backend":"codex","status":"queued","created":"","updated":""}\' $n > "$6/e$n/job.json"; echo "{\\"jobId\\":\\"e$n\\",\\"status\\":\\"queued\\"}"; exit 0; fi',
@@ -568,6 +568,51 @@ describe('building3d server module', () => {
     };
     await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
     expect(readFileSync(join(outside, 'reference-base.png'), 'utf8')).toBe('OUTSIDE');
+  });
+
+  it('R3-1: a destination parent swapped after the source check refuses before anything is removed outside', async () => {
+    const dir = await exportedBuilding();
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'reference-base.png'), 'OUTSIDE');
+    buildingFsHooks.afterSourceCheck = (from) => {
+      if (!from.endsWith('TW-B.reference.png')) return;
+      rmSync(join(dir, 'paint'), { recursive: true, force: true });
+      symlinkSync(outside, join(dir, 'paint'));
+    };
+    await expect(paintBuilding(install, repo, { building: 'twb', target: 'reference' }, style)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readFileSync(join(outside, 'reference-base.png'), 'utf8')).toBe('OUTSIDE');
+    expect(readdirSync(outside)).toEqual(['reference-base.png']);
+  });
+
+  it('R3-3: building.json is not written when the building directory is swapped before the metadata write', async () => {
+    answer('building-guide', { spec: 'TW-B', qa: { pass: true }, files: [] });
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    const dir = join(repo, 'assets', 'buildings', 'twb');
+    buildingFsHooks.beforeDestCheck = (to) => {
+      if (!/\.building\.json\.tmp-/.test(to)) return;
+      renameSync(dir, `${dir}-moved`);
+      symlinkSync(outside, dir);
+    };
+    await expect(runBuildingGuide(install, repo, { building: 'twb', spec: 'tw-b' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readdirSync(outside).filter((f) => f.startsWith('.building.json') || f === 'building.json')).toEqual([]);
+  });
+
+  it('R3-3: the export contract JSON is not rewritten when the output directory is swapped first', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'TW-B.json'), 'OUTSIDE');
+    writeFileSync(join(forge, 'building-export.file'), JSON.stringify({ sources: [{ path: join(repo, 'assets', 'x.png') }] }));
+    answer('building-export', { id: 'TW-B', json: 'OUT/TW-B.json', qa: { ok: true, errors: [] }, contract_errors: [], ok: true });
+    buildingFsHooks.beforeDestCheck = (to) => {
+      if (!/\.export-[^/]+\/out\/TW-B\.json$/.test(to)) return;
+      const out = dirname(to);
+      renameSync(out, `${out}-moved`);
+      symlinkSync(outside, out);
+    };
+    await expect(runBuildingExport(install, repo, { building: 'twb', spec: 'tw-b', facades: ['upload:facade.png'], id: 'TW-B' })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/leaves the building directory/) });
+    expect(readFileSync(join(outside, 'TW-B.json'), 'utf8')).toBe('OUTSIDE');
   });
 
   it('says what each face is in the paint prompt', () => {

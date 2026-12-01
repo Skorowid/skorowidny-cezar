@@ -209,13 +209,27 @@ adds no building rules of its own.
   again afterwards and on mismatch the cockpit fails (400 "a building path leaves the building directory"), removing
   the file only when its path still is the written inode and still inside the building. The same parent check runs
   before the tiles worker (upload directory), the compose worker (output path) and a step's temporary output.
-- **Window that stays open**: between the destination parent's `realpath` check and the `open` of the destination
-  (and, for the Python workers, between the check and the worker's own path-based write), a parent directory swapped
-  to a symlink in that instant is still followed by the intermediate path components, so a file can be created
-  outside the building; the post-write re-check detects and reports it but cannot undo a write outside the building
-  (the cockpit never deletes outside it). Closing it needs directory-handle APIs (`openat`) that Node does not offer.
-- Tests (seams `buildingFsHooks`): source swapped after lstat, destination parent swapped before the check, parent
-  swapped after the write.
+- **Round 4 (R3-1, R3-3): check before every mutation.** Every path-based mutation of this module (the destination
+  `rm`/`open` in the copy helper, `mkdir` and old-faces removal in the tree copy, the `building.json` temporary write and
+  `rename`, the export contract JSON rewrite, the `<step>/` removal and `rename`, the `paint/` and `painted/` `mkdir`)
+  first runs `assertParentConfined`: the `realpath` of the destination's parent must lie inside the building
+  directory's real path, else the call fails with 400 "a building path leaves the building directory" and that
+  mutation is not performed. A destination removal is therefore never preceded by an unchecked parent.
+- **What is checked, and when**: only the state of the path at the instant of each check. The source copy additionally
+  opens with `O_NOFOLLOW` (final component only) and reads from the handle.
+- **What is NOT guaranteed (race not eliminated)**: a concurrent same-user local process can still win the race
+  between a check and the following use: (a) swap-and-restore (a parent swapped to a symlink and back around the
+  check passes it); (b) an intermediate directory of a source path swapped after its check (`O_NOFOLLOW` covers only
+  the last component); (c) the Python workers' own path-based writes (tiles, compose) have no post-check at all;
+  (d) the post-write re-check can only report a write that landed outside, it cannot undo it, and the cockpit removes
+  a file only when it still is the written inode inside the building. Node's path-based APIs cannot close this; it
+  needs directory-handle APIs (`openat`) that Node does not offer. Defence is limited to the threat model of a local
+  process that is not racing the cockpit.
+- **Open items**: the cleanup `rm` of a step's temporary directory (`finally`, and the deferred removal after a
+  surviving worker stops) and the `mkdtemp` of that directory are path-based without a fresh check.
+- Tests (seams `buildingFsHooks`): source swapped after lstat; destination parent swapped before the check; parent
+  swapped after the write; R3-1 parent swapped after the source check with an outside file that must survive; R3-3
+  building directory swapped before the metadata write; export output directory swapped before the contract rewrite.
 
 ## Decision T-006 (technical)
 
