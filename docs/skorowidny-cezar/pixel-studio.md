@@ -33,10 +33,10 @@ The shared, unchanged-behaviour writer for `mcp.local.json` (Meshy and Pixel Stu
 | `POST …/jobs/:jobId/export` `{format}` | export a completed job; returns `{paths}` relative to the job directory |
 | `POST …/jobs/:jobId/process`, `…/collect` | re-run post-processing; collect a GPU job from `gpu-queue/` |
 | `POST /api/v1/p/:projectId/pixel-studio/uploads` | multipart `file` (PNG/JPEG/WebP image or JSON metadata ≤ 10 MB) → `{name}` in `assets/pixel-uploads/`; sketches, concepts, style references, masks, images to edit are referenced by that name |
-| `GET /api/v1/p/:projectId/pixel-studio/styles` | PixelForge style profiles `{styles, errors}` from `jobcli --json styles list` (cached 15 s); never fails — no install, an old PixelForge or bad output give an empty list with the reason in `errors`; file paths are stripped |
+| `GET /api/v1/p/:projectId/pixel-studio/styles` | PixelForge style profiles `{styles, errors}` from `jobcli --json styles list` (cached 15 s, failures too); never fails — no install, an old PixelForge or bad output give an empty list with the reason in `errors`; file paths are stripped |
 | `GET …/styles/:styleId/references/:name` | a style reference PNG, only when `(styleId, name)` is in the current listing and its realpath is inside `<pkg>/styles/` (else 404/400), `nosniff`, sandbox CSP |
 | `GET …/model3d/templates` | `{templates[{id, kind, name?, anchors[], poses[]}], errors}` from `jobcli --json model3d templates` (cached 15 s); never fails, like styles |
-| `POST …/model3d/fit` `{template, style?, anchors}` | fit preview without a job: `jobcli --json model3d fit … --out <tmp>` → `{fit, mesh}` (`fit.json`, `mesh.json` `pixelforge.mesh/1`); temp dir removed; local machine only (409 hosted) |
+| `POST …/model3d/fit` `{template, style?, anchors}` | fit preview without a job: `jobcli --json model3d fit … --out <tmp>` → `{fit, mesh}` (`fit.json`, `mesh.json` `pixelforge.mesh/1`); temp dir removed; one fit at a time per project (409 while one runs); local machine only (409 hosted) |
 | `GET …/gpu-queue`, `POST …/gpu-queue/sync` | sync = `git pull --rebase --autostash`, `git add gpu-queue`, commit, push — only that folder |
 
 Writes and process starts need the local-machine capability (hosted cockpit: 409), like Meshy. The styles listing and
@@ -99,10 +99,12 @@ Pixel Studio panel. The PixelForge side is the contract `PixelArt_Skorowid_Games
   anchors}`. The server checks the template, the anchor names and poses against the templates listing (400 with the
   available ones — an old PixelForge without model3d is refused before it runs) and the style like other tools,
   resolves every hero (`upload:<name>` or `<jobId>/<path>`, realpath-guarded, PNG/JPEG/WebP), writes the anchors file
-  with absolute image paths to `assets/pixel-uploads/anchors-<stamp>.json` and starts the usual worker:
+  with absolute image paths to a temp `cez-pixel-anchors-*/anchors-<stamp>.json` (PixelForge copies it into the job's
+  `inputs/` before printing the job id; the temp dir is removed when the request ends) and starts the usual worker:
   `create model3d --template= --style= --headings= --poses=idle,walk --density= --paint-over|--no-paint-over
   --per-canvas= --key-color= --anchors=<file> --backend=codex --hero=<path>…` (booleans become `--x`/`--no-x`, `hero`
-  repeats in anchors order). The worker waits up to 300 s for the job id (create fits and renders every frame).
+  repeats in anchors order). The worker waits up to 300 s for the job id (create fits and renders every frame); on
+  timeout the worker is stopped and the 409 asks to refresh the Library (a partly created job may show as failed).
   model3d runs on this machine only (`backend: codex`); the GPU queue is unchanged.
 - **Library** (`Model3dJobPanel`): `outputs.turn` (turn GIF; GIF is now a served job file type), `outputs.hero_compare`
   (hero | render | final), QA badges — `passed`, `part_drift_max_px` vs `drift_limit_px` (default 2),

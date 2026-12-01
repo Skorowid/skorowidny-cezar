@@ -1,5 +1,30 @@
 # skorowidny-cezar changes
 
+## 2026-12-01 — Pixel Studio: Style + "Model 3D -> klatki", review fixes N1–N5 (D-206)
+
+Branch `feat/pixel-studio-model3d` (Style select `68709e5a`, model3d tool `0e66b680`, these fixes on top). Review:
+`docs/skorowidny-cezar/pixel-studio-install-review.md` (branch `review/pixel-studio-install`); feature: [pixel-studio.md](pixel-studio.md).
+
+- N1: the model3d anchors file (absolute paths of this machine) is written to a temp `cez-pixel-anchors-*` dir, not
+  `assets/pixel-uploads/`; PixelForge copies it into the job's `inputs/` before printing the job id, and the temp dir is
+  removed when `POST jobs` returns.
+- N2: when PixelForge does not create the job in time (300 s model3d, 30 s otherwise) the worker is stopped and the 409
+  asks to refresh the Library, so no job appears after the error.
+- N3: a failed `styles list` / `model3d templates` is cached for 15 s like a listing: no new Python per refresh.
+- N4: one `model3d/fit` at a time per project; a second gets 409 until the first ends.
+- Tests (`pixel-studio-model3d.test.ts`, `pixel-studio-api.test.ts`): new N1–N4 cases fail on `0e66b680` and pass here.
+
+### Verification (2026-12-01, fresh `npm ci` in the task worktree, Node 24, WSL)
+
+| Gate | Result |
+|---|---|
+| `npm run typecheck` (contract, client, server, web with `three`, release) | PASS |
+| `npm test` (full, `--maxWorkers=8`) | 876/906 files, 14225 passed, 70 failed, 27 skipped (406 s). The 26 files unrelated to Pixel Studio rerun alone (`--maxWorkers=4`): 22 PASS, 6 failures left in `git`, `git-changes`, `checkout`, `open-in-app` — machine git config (`insteadOf git@github.com:`, `/usr/bin/gh` helper) and WSL path; files not touched by this branch. The 1 Pixel Studio failure (API test still expecting `pixel-uploads`) fixed; Pixel Studio suites 48 passed / 7 skipped |
+| `npm run test:unit` | PASS — 50 |
+| `npm run build` incl. `check:pack` | PASS — 1304 files, 186 under `web/dist` (`three` in its own lazy chunk) |
+| `npm run test:package` | PASS — 34 |
+| Real PixelForge (`PIXELFORGE_TEST_PKG` = PixelArt `origin/pc/line-candidate` `8f6667f9f` `tools/pixelforge`, `.venv`, renderer3d `node_modules` linked; `renderer_ready()` → `None`) | PASS — 8 files, 103 passed, 0 skipped (Pixel Studio server + web suites) |
+
 ## 2026-11-27 — Runner tests used the real CLIs; a restart could resume a task twice
 
 - `packages/cezar/vitest.setup.ts` imported the usage-limit monitor at the top (0192afa4). A module the setup file imports loads before a test file's `vi.mock`, so every runner it pulled in kept the real `node:child_process`: the claude/junie SIGTERM-escalation, EPIPE, provider-list, config and fallback suites spawned real CLIs instead of their fakes and failed on CI and here alike (11 of the 13 red files). The import now happens in `beforeEach`.

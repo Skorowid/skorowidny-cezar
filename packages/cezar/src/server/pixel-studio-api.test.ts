@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
@@ -244,7 +244,7 @@ describe('Pixel Studio API', () => {
     writeFileSync(join(forge, '.venv', 'bin', 'python'), [
       '#!/bin/sh',
       `cd "${forge}"`,
-      'if [ "$5" = create ]; then printf "%s" "$7" > request.json; echo \'{"jobId":"m9","status":"queued"}\'; exit 0; fi',
+      'if [ "$5" = create ]; then printf "%s" "$7" > request.json; a=$(printf "%s" "$7" | sed -n \'s/.*"anchors":"\\([^"]*\\)".*/\\1/p\'); cp "$a" anchors-seen.json; echo \'{"jobId":"m9","status":"queued"}\'; exit 0; fi',
       'if [ "$7" = templates ]; then cat templates.json; exit 0; fi',
       'if [ "$7" = fit ]; then prev=""; for a in "$@"; do [ "$prev" = --out ] && out="$a"; prev="$a"; done; mkdir -p "$out"; cp fit.json mesh.json "$out"/; echo "{}"; exit 0; fi',
       'cat listing.json',
@@ -275,8 +275,11 @@ describe('Pixel Studio API', () => {
     expect(await started.json()).toEqual({ jobId: 'm9', status: 'queued' });
     const request = JSON.parse(readFileSync(join(forge, 'request.json'), 'utf8'));
     expect(request).toMatchObject({ tool: 'model3d', template: 'sedan', headings: 32, paintOver: false, density: 'game', perCanvas: 4, hero: [join(repoRoot, 'assets', 'pixel-uploads', 'hero.png')] });
-    expect(request.anchors).toMatch(/assets\/pixel-uploads\/anchors-.*\.json$/);
-    expect(JSON.parse(readFileSync(request.anchors, 'utf8'))).toMatchObject({ schema: 'pixelforge.anchors/1', template: 'sedan', heroes: [{ image: join(repoRoot, 'assets', 'pixel-uploads', 'hero.png'), yaw_deg: 45 }] });
+    // review N1: a temp file outside the project, gone once the job id is back
+    expect(request.anchors).toMatch(/cez-pixel-anchors-[^/]+\/anchors-.*\.json$/);
+    expect(request.anchors.startsWith(repoRoot)).toBe(false);
+    expect(existsSync(request.anchors)).toBe(false);
+    expect(JSON.parse(readFileSync(join(forge, 'anchors-seen.json'), 'utf8'))).toMatchObject({ schema: 'pixelforge.anchors/1', template: 'sedan', heroes: [{ image: join(repoRoot, 'assets', 'pixel-uploads', 'hero.png'), yaw_deg: 45 }] });
     // the Library reads model3d outputs and serves the turn GIF
     const job = join(repoRoot, 'assets', 'jobs', 'm9');
     mkdirSync(join(job, 'out'), { recursive: true });

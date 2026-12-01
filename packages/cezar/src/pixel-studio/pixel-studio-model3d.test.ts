@@ -159,6 +159,45 @@ describe('model3d server module', () => {
     fakePython('echo "anchor headL outside the hero" >&2; exit 1');
     await expect(fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/fit failed: anchor headL outside the hero/) });
   });
+
+  it('caches a failed template listing like a good one (review N3)', async () => {
+    fakePython('echo "$@" >> calls.log; echo "broken install" >&2; exit 2');
+    expect((await listPixelModelTemplates(install, repo)).errors[0]?.error).toMatch(/broken install/);
+    expect((await listPixelModelTemplates(install, repo)).errors[0]?.error).toMatch(/broken install/);
+    expect(readFileSync(join(forge, 'calls.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+    clearPixelModelTemplateCache();
+    await listPixelModelTemplates(install, repo);
+    expect(readFileSync(join(forge, 'calls.log'), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('runs one fit at a time per project (review N4)', async () => {
+    writeFileSync(join(forge, 'fit.json'), '{}');
+    writeFileSync(join(forge, 'mesh.json'), JSON.stringify(mesh));
+    fakePython('prev=""; for a in "$@"; do [ "$prev" = --out ] && out="$a"; prev="$a"; done; sleep 1; mkdir -p "$out" && cp fit.json mesh.json "$out"/');
+    const first = fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() });
+    await expect(fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/already running/) });
+    // another project is not held back
+    const other = join(base, 'other');
+    mkdirSync(uploadsDir(other), { recursive: true });
+    writeFileSync(join(uploadsDir(other), 'hero.png'), 'PNGHERO');
+    await expect(fitPixelModel(install, other, { template: 'sedan', anchors: anchors() })).resolves.toMatchObject({ mesh: { template: 'sedan' } });
+    await expect(first).resolves.toMatchObject({ mesh: { template: 'sedan' } });
+    // released after success and after failure
+    await expect(fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() })).resolves.toBeTruthy();
+    fakePython('exit 1');
+    await expect(fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() })).rejects.toMatchObject({ status: 409 });
+    await expect(fitPixelModel(install, repo, { template: 'sedan', anchors: anchors() })).rejects.toThrow(/fit failed/);
+  }, 20_000);
+
+  it('stops a worker that does not create the job in time and says to refresh the Library (review N2)', async () => {
+    fakePython('echo $$ > worker.pid; exec sleep 30');
+    const input = createPixelJobInputSchema.parse({ tool: 'model3d', template: 'sedan', anchors: anchors() });
+    await expect(startJob(install, repo, input, 300)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/worker was stopped\. Refresh the Library/) });
+    const pid = Number(readFileSync(join(forge, 'worker.pid'), 'utf8'));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
+  }, 10_000);
 });
 
 // Opt in: a PixelForge checkout with model3d (`PIXELFORGE_TEST_PKG=<checkout>/tools/pixelforge`): real templates and a
@@ -220,6 +259,8 @@ describe.skipIf(!python)('model3d worker flags', () => {
       'def create(argv):',
       '    root = pathlib.Path(argv[1]); d = root / "m1"; d.mkdir(parents=True, exist_ok=True)',
       '    (root / "argv.json").write_text(json.dumps(argv))',
+      '    a = [x for x in argv if x.startswith("--anchors=")]',
+      '    if a: (root / "anchors-seen.json").write_text(pathlib.Path(a[0].split("=", 1)[1]).read_text())',
       '    (d / "job.json").write_text(json.dumps({"schema": "pixelforge.job/1", "id": "m1", "tool": "model3d", "backend": "codex", "status": "queued", "created": "", "updated": "", "params": {}, "outputs": {"turn": "out/turn.gif", "hero_compare": "out/hero-compare.png", "mesh": "inputs/mesh.json", "fit": "inputs/fit.json"}, "qa": {}, "error": None}))',
       '    return d, {"id": "m1", "backend": "codex"}',
       'def generate(d): return {"status": "failed"}',
@@ -230,12 +271,17 @@ describe.skipIf(!python)('model3d worker flags', () => {
     const started = await startJob(install, repo, input);
     expect(started).toEqual({ jobId: 'm1', status: 'queued' });
     const argv = JSON.parse(readFileSync(join(repo, 'assets', 'jobs', 'argv.json'), 'utf8')) as string[];
-    const anchorsFile = readdirSync(uploadsDir(repo)).find((n) => n.startsWith('anchors-'));
     expect(argv).toEqual([
       '--root', join(repo, 'assets', 'jobs'), 'create', 'model3d',
       '--template=sedan', '--style=brinkrunners-city-v0', '--headings=16', '--density=fine', '--no-paint-over', '--per-canvas=6', '--key-color=#00FF00',
-      `--anchors=${join(uploadsDir(repo), anchorsFile!)}`, '--backend=codex', `--hero=${join(uploadsDir(repo), 'hero.png')}`,
+      expect.stringMatching(/^--anchors=.*\/cez-pixel-anchors-[^/]+\/anchors-[^/]+\.json$/), '--backend=codex', `--hero=${join(uploadsDir(repo), 'hero.png')}`,
     ]);
+    // review N1: the anchors file lived in a temp dir PixelForge read during create, not in the project's uploads
+    const anchorsPath = argv[11]!.slice('--anchors='.length);
+    expect(anchorsPath.startsWith(repo)).toBe(false);
+    expect(existsSync(anchorsPath)).toBe(false);
+    expect(readdirSync(uploadsDir(repo)).filter((n) => n.startsWith('anchors-'))).toEqual([]);
+    expect(JSON.parse(readFileSync(join(repo, 'assets', 'jobs', 'anchors-seen.json'), 'utf8')).heroes[0].image).toBe(join(uploadsDir(repo), 'hero.png'));
     const poses = await startJob(install, repo, createPixelJobInputSchema.parse({ tool: 'model3d', template: 'character-humanoid', poses: ['idle', 'walk'], anchors: { ...anchors(), template: 'character-humanoid' } }));
     expect(poses.jobId).toBe('m1');
     const argv2 = JSON.parse(readFileSync(join(repo, 'assets', 'jobs', 'argv.json'), 'utf8')) as string[];

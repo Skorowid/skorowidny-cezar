@@ -453,26 +453,29 @@ export interface StartedJob {
  * Start a job: the worker prints {jobId, status} as soon as the job exists, then keeps generating
  * in the background (Codex takes 1–3 minutes per step). Its output goes to `<jobs>/worker.log`.
  */
-export async function startJob(install: PixelForgeInstall, projectRoot: string, input: CreatePixelJobInput & Record<string, unknown>): Promise<StartedJob> {
+export async function startJob(install: PixelForgeInstall, projectRoot: string, input: CreatePixelJobInput & Record<string, unknown>, timeoutMs?: number): Promise<StartedJob> {
   const root = jobsDir(projectRoot);
   await mkdir(root, { recursive: true });
   const arg: Record<string, unknown> = { ...input, queue: join(projectRoot, 'gpu-queue') };
   const safeUpload = (name: string) => safeUploadPath(projectRoot, name);
   const jobFile = (ref: string) => fileRefPath(projectRoot, ref);
-  if (input.tool === 'model3d') {
-    // The anchors file keeps the cockpit's request next to the uploads; PixelForge copies it into inputs/.
-    const written = await writeModelAnchors(projectRoot, input.anchors as PixelModelAnchors, String(input.template), uploadsDir(projectRoot));
-    arg.anchors = written.path;
-    arg.hero = written.heroes;
-  }
-  for (const key of ['reference', 'source', 'start', 'end', 'sheet', 'sheetJson'] as const) {
-    if (typeof arg[key] === 'string') arg[key] = await jobFile(arg[key] as string);
-  }
-  if (typeof arg.mask === 'string') arg.mask = await safeUpload(arg.mask);
-  if (typeof arg.concept === 'string') arg.concept = await safeUpload(arg.concept);
-  if (Array.isArray(arg.styles)) arg.styles = await Promise.all(arg.styles.map((name) => safeUpload(String(name))));
+  // model3d anchors hold this machine's absolute paths: a temp file, never the project tree (review N1).
+  // PixelForge copies them into the job's inputs/ before it prints the job id, so the file goes when we return.
+  let anchorsDir: string | null = null;
   const logFd = openSync(join(root, 'worker.log'), 'a');
   try {
+    if (input.tool === 'model3d') {
+      anchorsDir = await mkdtemp(join(tmpdir(), 'cez-pixel-anchors-'));
+      const written = await writeModelAnchors(projectRoot, input.anchors as PixelModelAnchors, String(input.template), anchorsDir);
+      arg.anchors = written.path;
+      arg.hero = written.heroes;
+    }
+    for (const key of ['reference', 'source', 'start', 'end', 'sheet', 'sheetJson'] as const) {
+      if (typeof arg[key] === 'string') arg[key] = await jobFile(arg[key] as string);
+    }
+    if (typeof arg.mask === 'string') arg.mask = await safeUpload(arg.mask);
+    if (typeof arg.concept === 'string') arg.concept = await safeUpload(arg.concept);
+    if (Array.isArray(arg.styles)) arg.styles = await Promise.all(arg.styles.map((name) => safeUpload(String(name))));
     const child = spawn(install.python, ['-I', '-c', WORKER, install.pkg, 'create', root, JSON.stringify(arg)], {
       cwd: projectRoot,
       stdio: ['ignore', 'pipe', logFd],
@@ -480,8 +483,12 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     });
     const first = await new Promise<string>((resolveLine, reject) => {
       let buf = '';
-      // model3d fits and renders every frame before the job exists (no image_gen yet).
-      const timer = setTimeout(() => reject(new PixelStudioRefusal('PixelForge did not create the job in time', 409)), input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000);
+      // model3d fits and renders every frame before the job exists (no image_gen yet). On timeout the
+      // worker is stopped so no job appears after the 409 (review N2); a half-created one may remain.
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new PixelStudioRefusal('PixelForge did not create the job in time; the worker was stopped. Refresh the Library: a partly created job may be listed as failed', 409));
+      }, timeoutMs ?? (input.tool === 'model3d' ? MODEL3D_CREATE_MS : 30_000));
       child.stdout?.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
         const nl = buf.indexOf('\n');
@@ -499,11 +506,13 @@ export async function startJob(install: PixelForgeInstall, projectRoot: string, 
     return z.object({ jobId: z.string(), status: pixelJobStatusSchema }).parse(JSON.parse(first));
   } finally {
     closeSync(logFd);
+    if (anchorsDir) await rm(anchorsDir, { recursive: true, force: true });
   }
 }
 
 /** How long a model3d `create` may take (fit + style-rig render of all headings) before the job id is printed. */
 export const MODEL3D_CREATE_MS = 300_000;
+
 
 /** Re-run post-processing (done/generated jobs) or collect a GPU job; waits for completion. */
 export async function runWorker(install: PixelForgeInstall, projectRoot: string, mode: 'process' | 'collect', jobId: string): Promise<PixelJob> {
@@ -625,7 +634,7 @@ export function listPixelStyles(install: PixelForgeInstall | null, projectRoot: 
       return parsePixelStyleList(JSON.parse(result.stdout));
     } catch (err) {
       const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
-      styleCache.delete(key);
+      // a failure is cached like a listing: no new Python per refresh while PixelForge is broken (review N3)
       return { styles: [], errors: [{ error: `PixelForge styles list failed: ${stderr || (err as Error).message}` }], referencePaths: new Map() };
     }
   })();
@@ -730,7 +739,6 @@ export function listPixelModelTemplates(install: PixelForgeInstall | null, proje
       return parsePixelModelTemplates(JSON.parse(result.stdout));
     } catch (err) {
       const stderr = String((err as { stderr?: string }).stderr ?? '').trim().split('\n').slice(-1)[0];
-      templateCache.delete(key);
       return { templates: [], errors: [{ error: `PixelForge model3d templates failed: ${stderr || (err as Error).message}` }] };
     }
   })();
@@ -764,6 +772,20 @@ const FIT_FILE_MAX = 32 * 1024 * 1024;
  * `fit.json` + `mesh.json` for the browser's 3D preview. The temporary directory is always removed.
  */
 export async function fitPixelModel(install: PixelForgeInstall, projectRoot: string, input: PixelModelFitInput): Promise<PixelModelFitResult> {
+  // one fit at a time per project (review N4); each may run for up to 120 s
+  const key = resolve(projectRoot);
+  if (fitsRunning.has(key)) throw new PixelStudioRefusal('a model3d fit is already running for this project; try again when it finishes', 409);
+  fitsRunning.add(key);
+  try {
+    return await fitOnce(install, projectRoot, input);
+  } finally {
+    fitsRunning.delete(key);
+  }
+}
+
+const fitsRunning = new Set<string>();
+
+async function fitOnce(install: PixelForgeInstall, projectRoot: string, input: PixelModelFitInput): Promise<PixelModelFitResult> {
   const dir = await mkdtemp(join(tmpdir(), 'cez-pixel-fit-'));
   try {
     const { path, heroes } = await writeModelAnchors(projectRoot, input.anchors, input.template, dir);
