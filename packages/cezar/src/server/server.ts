@@ -380,7 +380,7 @@ import {
   runWorker as runPixelWorker,
   saveUpload as savePixelUpload,
   UPLOAD_MAX_BYTES as PIXEL_UPLOAD_MAX_BYTES,
-  UPLOAD_TYPES as PIXEL_UPLOAD_TYPES,
+  uploadExtension as pixelUploadExtension,
   setPixelHome,
   setProjectPixelStudio,
   startJob as startPixelJob,
@@ -3628,14 +3628,14 @@ export function createApp(deps: ServerDeps) {
             file: z
               .instanceof(File, { message: 'Choose an image file' })
               .refine((f) => f.size >= 1 && f.size <= PIXEL_UPLOAD_MAX_BYTES, { message: 'File must be smaller than 10 MB' })
-              .refine((f) => Object.hasOwn(PIXEL_UPLOAD_TYPES, f.type), { message: 'Use a PNG, JPEG, WebP image or JSON metadata' }),
+              .refine((f) => pixelUploadExtension(f.type, f.name) !== null, { message: 'Use a PNG, JPEG, WebP image, JSON metadata or a .gpl/.hex palette' }),
           }),
       ),
       async (c) => {
         if (!capabilities().localHandoff) return c.json({ error: 'Upload on the machine hosting cezar.' }, 409);
         const { file } = c.req.valid('form');
         try {
-          const name = await savePixelUpload(c.get('project').root, new Uint8Array(await file.arrayBuffer()), file.type);
+          const name = await savePixelUpload(c.get('project').root, new Uint8Array(await file.arrayBuffer()), file.type, file.name);
           return c.json({ name }, 201);
         } catch (err) {
           if (err instanceof PixelStudioRefusal) return c.json({ error: err.message }, err.status);

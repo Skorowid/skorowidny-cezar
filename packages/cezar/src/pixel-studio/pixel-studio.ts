@@ -22,7 +22,7 @@ import type {
   PixelStyle,
   PixelStyleList,
 } from '@open-mercato/cezar-contract';
-import { pixelJobStatusSchema, pixelJobToolSchema, pixelMeshSchema, pixelModelTemplateSchema, pixelStyleSchema } from '@open-mercato/cezar-contract';
+import { isPixelPaletteUpload, pixelJobStatusSchema, pixelJobToolSchema, pixelMeshSchema, pixelModelTemplateSchema, pixelStyleSchema } from '@open-mercato/cezar-contract';
 import { privateMcpPath } from '../core/private-mcp.ts';
 import { parseMcpFile, readTextOrNull, setPrivateMcpServer, type McpWriteOps } from '../core/private-mcp-write.ts';
 
@@ -344,7 +344,7 @@ const WORKER = [
   'mode, root, arg = sys.argv[2], Path(sys.argv[3]), json.loads(sys.argv[4])',
   'if mode == "create":',
   '    t = arg["tool"]',
-  '    keys = {"tileSize": "tile", "blockHeight": "block-height", "edgeOutline": "edge-outline", "sheetJson": "sheet-json", "perCanvas": "per-canvas", "paintOver": "paint-over", "keyColor": "key-color"}',
+  '    keys = {"tileSize": "tile", "blockHeight": "block-height", "edgeOutline": "edge-outline", "sheetJson": "sheet-json", "perCanvas": "per-canvas", "paintOver": "paint-over", "keyColor": "key-color", "poseGuide": "pose-guide"}',
   '    argv = ["--root", str(root), "create", t]',
   '    if t == "ui":',
   '        from pixelforge.prompts import resolve_style',
@@ -386,16 +386,36 @@ const WORKER = [
 
 const UPLOAD_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
 export const UPLOAD_TYPES: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'application/json': '.json' };
+/**
+ * Palette files (`--palette <file>`: GIMP `.gpl`, Lospec `.hex`). Browsers send them as text/plain, an
+ * octet stream or with no type at all, so the extension of the uploaded file name decides.
+ */
+export const PALETTE_UPLOAD_TYPES: readonly string[] = ['text/plain', 'application/octet-stream', 'application/x-gimp-palette', ''];
+export const PALETTE_UPLOAD_EXTS: readonly string[] = ['.gpl', '.hex'];
+export const PALETTE_UPLOAD_MAX_BYTES = 256 * 1024;
 export const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+
+/** The stored extension of an upload, or null when its type (and, for palettes, file name) is not accepted. */
+export function uploadExtension(type: string, fileName?: string): string | null {
+  const bare = type.split(';')[0]!.trim().toLowerCase();
+  const dot = fileName ? fileName.lastIndexOf('.') : -1;
+  const ext = dot >= 0 ? fileName!.slice(dot).toLowerCase() : '';
+  if (PALETTE_UPLOAD_EXTS.includes(ext) && PALETTE_UPLOAD_TYPES.includes(bare)) return ext;
+  return UPLOAD_TYPES[type] ?? null;
+}
 
 export function uploadsDir(projectRoot: string): string {
   return join(projectRoot, 'assets', 'pixel-uploads');
 }
 
-export async function saveUpload(projectRoot: string, bytes: Uint8Array, type: string): Promise<string> {
-  const ext = UPLOAD_TYPES[type];
-  if (!ext) throw new PixelStudioRefusal('use a PNG, JPEG, WebP image or JSON metadata', 400);
+export async function saveUpload(projectRoot: string, bytes: Uint8Array, type: string, fileName?: string): Promise<string> {
+  const ext = uploadExtension(type, fileName);
+  if (!ext) throw new PixelStudioRefusal('use a PNG, JPEG, WebP image, JSON metadata or a .gpl/.hex palette', 400);
   if (bytes.byteLength < 1 || bytes.byteLength > UPLOAD_MAX_BYTES) throw new PixelStudioRefusal('file must be smaller than 10 MB', 400);
+  if (PALETTE_UPLOAD_EXTS.includes(ext)) {
+    if (bytes.byteLength > PALETTE_UPLOAD_MAX_BYTES) throw new PixelStudioRefusal('a palette file must be smaller than 256 KB', 400);
+    if (bytes.includes(0)) throw new PixelStudioRefusal('a palette file must be text (.gpl or .hex)', 400);
+  }
   const dir = uploadsDir(projectRoot);
   await mkdir(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
@@ -596,6 +616,7 @@ export async function startJobTracked(install: PixelForgeInstall, projectRoot: s
     for (const key of ['reference', 'source', 'start', 'end', 'sheet', 'sheetJson'] as const) {
       if (typeof arg[key] === 'string') arg[key] = await jobFile(arg[key] as string);
     }
+    if (typeof arg.palette === 'string' && isPixelPaletteUpload(arg.palette)) arg.palette = await safeUpload(arg.palette.slice('upload:'.length));
     if (typeof arg.mask === 'string') arg.mask = await safeUpload(arg.mask);
     if (typeof arg.concept === 'string') arg.concept = await safeUpload(arg.concept);
     if (Array.isArray(arg.styles)) arg.styles = await Promise.all(arg.styles.map((name) => safeUpload(String(name))));

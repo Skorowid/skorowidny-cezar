@@ -198,6 +198,46 @@ export function styleReferences(style: PixelStyle, tool: GenTool, kind?: 'scene'
   })
 }
 
+/** Accepted palette files (`jobcli --palette <file>`): GIMP `.gpl` and Lospec `.hex`. */
+export const PALETTE_FILE_ACCEPT = '.gpl,.hex,text/plain'
+
+/** `upload:<name>.gpl|.hex` — a palette file uploaded for this job instead of a preset name. */
+export function isPaletteUpload(palette: string): boolean {
+  return /^upload:[A-Za-z0-9][A-Za-z0-9_.-]*\.(gpl|hex)$/.test(palette)
+}
+
+/** Whether a palette stays when the style is cleared: presets and uploaded files do, a style's project palette does not. */
+export function keepsPaletteWithoutStyle(palette: string): boolean {
+  return (PALETTES as readonly string[]).includes(palette) || isPaletteUpload(palette)
+}
+
+/** Select label of a palette option: uploaded files are shown as `file: <name>`. */
+export function paletteLabel(palette: string): string {
+  return isPaletteUpload(palette) ? `file: ${palette.slice('upload:'.length)}` : palette
+}
+
+/**
+ * animate options of the pixel-studio feedback (`--body`, `--look`, `--motion`, `--attachments`, `--pose-guide`):
+ * only what differs from PixelForge's defaults is sent, so the default form gives today's job.
+ */
+export interface AnimateFeedback {
+  body: 'biped' | 'quadruped' | 'flyer' | 'blob'
+  look: string
+  motion: string
+  attachments: 'full' | 'minimal'
+  poseGuide: boolean
+}
+export const ANIMATE_FEEDBACK_DEFAULTS: AnimateFeedback = { body: 'biped', look: '', motion: '', attachments: 'full', poseGuide: true }
+export function animateFeedbackPayload(f: AnimateFeedback): { body?: AnimateFeedback['body']; look?: string; motion?: string; attachments?: 'minimal'; poseGuide?: 'off' } {
+  return {
+    ...(f.body !== 'biped' ? { body: f.body } : {}),
+    ...(f.look.trim() ? { look: f.look.trim() } : {}),
+    ...(f.motion.trim() ? { motion: f.motion.trim() } : {}),
+    ...(f.attachments === 'minimal' ? { attachments: 'minimal' as const } : {}),
+    ...(!f.poseGuide ? { poseGuide: 'off' as const } : {}),
+  }
+}
+
 /** Palette select options: the Lospec presets plus the current (style) palette when it is another one. */
 export function paletteOptions(current: string): string[] {
   return current && !(PALETTES as readonly string[]).includes(current) ? [...PALETTES, current] : [...PALETTES]

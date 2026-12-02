@@ -21,7 +21,8 @@ const styleList: PixelStyleList = {
   errors: [],
 }
 const getStyles = vi.hoisted(() => vi.fn(async (): Promise<PixelStyleList> => ({ styles: [], errors: [] })))
-vi.mock('@/api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/api/client')>()), createPixelJob: create, exportPixelJob: exportJob, getPixelStyles: getStyles }))
+const uploadImage = vi.hoisted(() => vi.fn(async () => ({ name: '20261202-pal.gpl' })))
+vi.mock('@/api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/api/client')>()), createPixelJob: create, exportPixelJob: exportJob, getPixelStyles: getStyles, uploadPixelImage: uploadImage }))
 const job: PixelJob = { id: 'job1', tool: 'character8', status: 'done', backend: 'codex', created: '', updated: '', params: {}, outputs: { frames: ['out/frame.png'], sheet: 'out/sheet.png', json: 'out/sheet.json' }, qa: {}, error: null, raw: [] }
 afterEach(() => { cleanup(); create.mockClear() })
 
@@ -75,9 +76,59 @@ it('submits animation auto size and optional animation fields', async () => {
   expect((create.mock.calls[0] as unknown[] | undefined)?.[0]).not.toHaveProperty('size')
   fireEvent.change(screen.getByLabelText('Size'), { target: { value: '64' } })
   fireEvent.change(screen.getByLabelText('Weapon'), { target: { value: 'sword' } })
-  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'red cloak' } })
+  fireEvent.change(screen.getByLabelText('Motion'), { target: { value: 'red cloak flapping' } })
   fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
-  await waitFor(() => expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ size: 64, weapon: 'sword', description: 'red cloak' })))
+  await waitFor(() => expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ size: 64, weapon: 'sword', motion: 'red cloak flapping' })))
+})
+
+describe('animate feedback fields (body, look, motion, attachments, pose guide)', () => {
+  const renderAnimate = () => {
+    render(<QueryClientProvider client={createQueryClient()}><Generate jobs={[job]} onStarted={vi.fn()} /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Tool'), { target: { value: 'animate' } })
+  }
+  const sent = () => (create.mock.calls.at(-1) as unknown[] | undefined)?.[0] as Record<string, unknown>
+
+  it("defaults to today's behaviour: biped, full attachments, pose guide on, nothing new sent", async () => {
+    renderAnimate()
+    expect((screen.getByLabelText('Body type') as HTMLSelectElement).value).toBe('biped')
+    expect((screen.getByLabelText('Attachments') as HTMLSelectElement).value).toBe('full')
+    expect((screen.getByLabelText('Pose guide') as HTMLInputElement).checked).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    for (const key of ['body', 'look', 'motion', 'attachments', 'poseGuide', 'description']) expect(sent()).not.toHaveProperty(key)
+  })
+
+  it('sends the chosen body, look, motion, attachments and pose guide', async () => {
+    renderAnimate()
+    fireEvent.change(screen.getByLabelText('Body type'), { target: { value: 'quadruped' } })
+    fireEvent.change(screen.getByLabelText('Look'), { target: { value: ' robot dog, chrome plates ' } })
+    fireEvent.change(screen.getByLabelText('Motion'), { target: { value: 'fast trot' } })
+    fireEvent.change(screen.getByLabelText('Attachments'), { target: { value: 'minimal' } })
+    fireEvent.click(screen.getByLabelText('Pose guide'))
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ tool: 'animate', body: 'quadruped', look: 'robot dog, chrome plates', motion: 'fast trot', attachments: 'minimal', poseGuide: 'off' })))
+  })
+})
+
+describe('palette file upload', () => {
+  afterEach(() => uploadImage.mockClear())
+
+  it('uploads a .gpl palette and sends it as upload:<name>, also without a style', async () => {
+    render(<QueryClientProvider client={createQueryClient()}><Generate jobs={[job]} onStarted={vi.fn()} /></QueryClientProvider>)
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'adult courier' } })
+    const file = new File(['GIMP Palette\n255 0 0 red\n'], 'city.gpl', { type: '' })
+    fireEvent.change(screen.getByLabelText('Palette file'), { target: { files: [file] } })
+    await waitFor(() => expect((screen.getByLabelText('Palette') as HTMLSelectElement).value).toBe('upload:20261202-pal.gpl'))
+    expect(uploadImage).toHaveBeenCalledWith(file)
+    expect(screen.getByRole('option', { name: 'file: 20261202-pal.gpl' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ tool: 'character8', palette: 'upload:20261202-pal.gpl' })))
+  })
+
+  it('offers the palette file field on the new terrain tools', () => {
+    render(<QueryClientProvider client={createQueryClient()}><NewToolForm tool="tileset47" jobs={[job]} onTool={vi.fn()} onStarted={vi.fn()} /></QueryClientProvider>)
+    expect((screen.getByLabelText('Palette file') as HTMLInputElement).accept).toBe('.gpl,.hex,text/plain')
+  })
 })
 
 describe('project Style select', () => {

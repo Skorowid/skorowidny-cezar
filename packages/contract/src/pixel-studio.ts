@@ -92,7 +92,19 @@ export const pixelStyleIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 
  * input below) — any preset name such as a style's project palette (`brinkrunners-v0`); PixelForge
  * validates the name.
  */
-const paletteName = z.union([pixelPalettePresetSchema, z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'must be a palette name')]);
+const paletteName = z.union([
+  pixelPalettePresetSchema,
+  z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'must be a palette name'),
+  /** A palette file uploaded through …/pixel-studio/uploads (GIMP `.gpl` or Lospec `.hex`); allowed with or without a style. */
+  z.string().regex(/^upload:[A-Za-z0-9][A-Za-z0-9_.-]{0,115}\.(gpl|hex)$/, 'must be upload:<name>.gpl or upload:<name>.hex'),
+]);
+/** `upload:<name>.gpl|.hex` — a palette file rather than a preset name. */
+export function isPixelPaletteUpload(palette: string): boolean {
+  return /^upload:[A-Za-z0-9][A-Za-z0-9_.-]{0,115}\.(gpl|hex)$/.test(palette);
+}
+/** animate `--body` (pixel-studio README "Processing feedback"): the skeleton of the pose guide; PixelForge default biped. */
+export const pixelAnimateBodySchema = z.enum(['biped', 'quadruped', 'flyer', 'blob']);
+export type PixelAnimateBody = z.infer<typeof pixelAnimateBodySchema>;
 const quality = z.enum(['standard', 'hd']);
 /** A file uploaded through POST …/pixel-studio/uploads (name only, never a path). */
 const uploadName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/);
@@ -187,7 +199,18 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
     direction: z.string().min(2).max(20).default('east'),
     size: size.optional(),
     weapon: z.enum(['sword', 'staff', 'bow']).optional(),
+    /** Old name of `motion` (`jobcli --description` is its alias for animate). */
     description: z.string().max(500).optional(),
+    /**
+     * pixel-studio feedback options, all optional: absent = PixelForge's default (biped, full, on), so an older
+     * PixelForge without these flags keeps working. `look` is the character's identity (`--look`), NOT the
+     * plate/vehicle painted|pixel look; `motion` describes the movement (`--motion`).
+     */
+    body: pixelAnimateBodySchema.optional(),
+    look: z.string().min(1).max(500).optional(),
+    motion: z.string().min(1).max(500).optional(),
+    attachments: z.enum(['full', 'minimal']).optional(),
+    poseGuide: z.enum(['on', 'off']).optional(),
     colors: colors.default(16),
     palette: paletteName.optional(),
     backend: backend.default('codex'),
@@ -247,8 +270,8 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
 
 ]).superRefine((input, ctx) => {
   const palette = (input as { palette?: string }).palette;
-  if (palette !== undefined && !input.style && !pixelPalettePresetSchema.safeParse(palette).success) {
-    ctx.addIssue({ code: 'custom', path: ['palette'], message: `palette must be one of ${pixelPalettePresetSchema.options.join(', ')} unless a style is set` });
+  if (palette !== undefined && !input.style && !isPixelPaletteUpload(palette) && !pixelPalettePresetSchema.safeParse(palette).success) {
+    ctx.addIssue({ code: 'custom', path: ['palette'], message: `palette must be one of ${pixelPalettePresetSchema.options.join(', ')} or an uploaded .gpl/.hex file unless a style is set` });
   }
   if (input.tool === 'model3d' && input.anchors.template !== undefined && input.anchors.template !== input.template) {
     ctx.addIssue({ code: 'custom', path: ['anchors', 'template'], message: 'anchors.template must match template' });

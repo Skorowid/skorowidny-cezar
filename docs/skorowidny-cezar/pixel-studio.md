@@ -1,6 +1,6 @@
 # Pixel Studio — PixelForge pixel-art tools in cezar
 
-Author: Skorowid · Version 0.6 · 2026-12-01 · Status: "Budynek 3D -> sciany" (PS-13, D-250) on branch `feat/pixel-studio-building3d`, Codex review findings 1-4 fixed, re-review round 2 fixes on `feat/pixel-studio-building3d-r2`, awaiting re-review, not deployed (0.4: model3d, 0.3: style profiles, 0.2: all tools)
+Author: Skorowid · Version 0.7 · 2026-12-02 · Status: 0.7 tester feedback (animate body/look/motion/attachments/pose guide, palette files) on branch `feat/pixel-studio-feedback`, not deployed; 0.6: "Budynek 3D -> sciany" (PS-13, D-250) on branch `feat/pixel-studio-building3d`, Codex review findings 1-4 fixed, re-review round 2 fixes on `feat/pixel-studio-building3d-r2`, awaiting re-review, not deployed (0.4: model3d, 0.3: style profiles, 0.2: all tools)
 
 Requirements: repo `Skorowid/PixelArt_Skorowid_Games` — `docs/BRD.md` BR-04, `docs/frd/FRD-010-cezar-pixel-studio.md`, decisions D-003, D-008, D-020, D-021, T-003, T-006.
 
@@ -32,7 +32,7 @@ The shared, unchanged-behaviour writer for `mcp.local.json` (Meshy and Pixel Stu
 | `POST /api/v1/p/:projectId/pixel-studio/jobs` | starts a job (Python worker; answers as soon as the job exists, generation continues in the background, log `assets/jobs/worker.log`) |
 | `POST …/jobs/:jobId/export` `{format}` | export a completed job; returns `{paths}` relative to the job directory |
 | `POST …/jobs/:jobId/process`, `…/collect` | re-run post-processing; collect a GPU job from `gpu-queue/` |
-| `POST /api/v1/p/:projectId/pixel-studio/uploads` | multipart `file` (PNG/JPEG/WebP image or JSON metadata ≤ 10 MB) → `{name}` in `assets/pixel-uploads/`; sketches, concepts, style references, masks, images to edit are referenced by that name |
+| `POST /api/v1/p/:projectId/pixel-studio/uploads` | multipart `file` (PNG/JPEG/WebP image or JSON metadata ≤ 10 MB, or a GIMP `.gpl` / Lospec `.hex` palette ≤ 256 KB — text/plain, octet-stream or untyped, decided by the file name's extension) → `{name}` in `assets/pixel-uploads/`; sketches, concepts, style references, masks, images to edit are referenced by that name |
 | `GET /api/v1/p/:projectId/pixel-studio/styles` | PixelForge style profiles `{styles, errors}` from `jobcli --json styles list` (cached 15 s, failures too); never fails — no install, an old PixelForge or bad output give an empty list with the reason in `errors`; file paths are stripped |
 | `GET …/styles/:styleId/references/:name` | a style reference PNG, only when `(styleId, name)` is in the current listing and its realpath is inside `<pkg>/styles/` (else 404/400), `nosniff`, sandbox CSP |
 | `GET …/model3d/templates` | `{templates[{id, kind, name?, anchors[], poses[]}], errors}` from `jobcli --json model3d templates` (cached 15 s); never fails, like styles |
@@ -243,6 +243,27 @@ adds no building rules of its own.
   directory of the same name survives); temporary directory replaced by another one (removal skipped); `mkdtemp`
   with a swapped building directory (refused, nothing created outside).
 
+## Tester feedback: animate body/look/motion and palette files (0.7)
+
+Source: pixel-studio `main` f0a1be4 (`pixelforge/jobcli.py`, README "Processing feedback" and body/look/motion).
+
+- **animate** (contract `createPixelJobInputSchema`, tool `animate`) takes five optional fields, mapped by the WORKER:
+  `body` → `--body` (`biped|quadruped|flyer|blob`), `look` → `--look` (the character's identity — NOT the
+  plate/vehicle `painted|pixel` look, which Pixel Studio does not expose), `motion` → `--motion`, `attachments` →
+  `--attachments` (`full|minimal`), `poseGuide` → `--pose-guide` (`on|off`; a string, not a boolean, so the worker
+  never writes `--no-pose-guide`). `description` stays accepted as the old name (`jobcli --description` is the alias
+  of `--motion`). Absent fields are not sent: PixelForge's defaults (biped, full, on) apply and an older PixelForge
+  without these flags keeps working (technical decision).
+- **Generate → Animate a character**: Look (identity), Motion (replaces the old Description box), Body type,
+  Attachments, Pose guide checkbox. Defaults = today's behaviour; the form sends only values that differ from them
+  (`animateFeedbackPayload`).
+- **Palette files**: every Palette field (character8, animate, tileset, image, ui, isometric, platformer, tileset47)
+  has a "Palette file" input (`.gpl`, `.hex`); the upload becomes `palette: "upload:<name>.gpl|.hex"`, valid with or
+  without a style, and the worker passes its realpath-guarded absolute path as `--palette=<file>`. Lospec presets
+  stay options only: with a style the form sends no palette unless the user picks one, so PixelForge uses the style's
+  project palette (Brinkrunners up to 128 colours per element, D-211). Clearing the style keeps presets and uploaded
+  files and drops a style-only palette name.
+
 ## Decision T-006 (technical)
 
 Jobs started by agents in a run worktree also land in the project's main library: the MCP entry sets
@@ -291,6 +312,12 @@ the Codex generator.
   headers, traversal, unknown style, hosted 409); `packages/web/src/routes/pixel-studio/pixel-studio-building3d.test.ts`
   (quads and §2 orientation, UVs, bounds, texel density, QA badges, helpers) and `pixel-studio-building3d-form.test.tsx`
   (guide → faces → paint → export payloads, yaw off with a facade, badges, links, no-spec message).
+- Tester feedback (0.7): `packages/cezar/src/pixel-studio/pixel-studio-feedback.test.ts` (contract for the animate
+  fields and palette uploads, `uploadExtension`/`saveUpload` for `.gpl`/`.hex`, and the WORKER run by real Python
+  against a stand-in `pixelforge` package: `--body/--look/--motion/--attachments/--pose-guide`, no new flags by default,
+  `--palette=<absolute upload path>`); `pixel-studio-api.test.ts` (palette uploads, animate validation);
+  `pixel-studio-model.test.ts` (`animateFeedbackPayload`, palette helpers); `pixel-studio-route.test.tsx` (animate
+  fields' defaults and payload, palette file upload, palette file input on the terrain tools).
 - Nav/settings expectation lists updated (`nav-items.test.ts`, `app-shell.test.tsx`, `settings.test.tsx`).
 
 ## All PixelForge tools (D-021)

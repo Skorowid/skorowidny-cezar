@@ -117,6 +117,13 @@ describe('Pixel Studio API', () => {
     const metadata = await upload(new Blob(['{\"frames\":[]}'], { type: 'application/json' }), 'sheet.json');
     expect(metadata.status).toBe(201);
     expect(((await metadata.json()) as { name: string }).name).toMatch(/\.json$/);
+    // palette files (pixel-studio feedback): the file name decides for text/plain and octet-stream
+    const gpl = await upload(new Blob(['GIMP Palette\n255 0 0 red\n'], { type: 'text/plain' }), 'city.gpl');
+    expect(gpl.status).toBe(201);
+    expect(((await gpl.json()) as { name: string }).name).toMatch(/\.gpl$/);
+    const hex = await upload(new Blob(['ff0000\n'], { type: 'application/octet-stream' }), 'city.hex');
+    expect(((await hex.json()) as { name: string }).name).toMatch(/\.hex$/);
+    expect((await upload(new Blob(['notes'], { type: 'text/plain' }), 'notes.txt')).status).toBe(400);
   });
 
   it('validates the new tools', async () => {
@@ -125,6 +132,9 @@ describe('Pixel Studio API', () => {
     expect((await post({ tool: 'ui', items: [] })).status).toBe(400);
     expect((await post({ tool: 'edit', source: 'upload:../x', instruction: 'hat' })).status).toBe(400);
     expect((await post({ tool: 'character8', description: 'knight', palette: 'mspaint' })).status).toBe(400);
+    expect((await post({ tool: 'character8', description: 'knight', palette: 'upload:city.png' })).status).toBe(400);
+    expect((await post({ tool: 'animate', reference: 'job1/out/frames/000.png', body: 'snake' })).status).toBe(400);
+    expect((await post({ tool: 'animate', reference: 'job1/out/frames/000.png', poseGuide: true })).status).toBe(400);
     expect((await post({ tool: 'character8', description: 'knight', concept: '../../etc/passwd' })).status).toBe(400);
     // valid shapes reach the install check
     for (const body of [
@@ -132,6 +142,8 @@ describe('Pixel Studio API', () => {
       { tool: 'ui', items: ['button', 'orb'], theme: 'dark' },
       { tool: 'edit', source: 'job1/out/sheet.png', instruction: 'add a hat' },
       { tool: 'character8', description: 'knight', palette: 'endesga-32', quality: 'hd' },
+      { tool: 'character8', description: 'knight', palette: 'upload:city.gpl' },
+      { tool: 'animate', reference: 'job1/out/frames/000.png', body: 'quadruped', look: 'robot dog', motion: 'trot', attachments: 'minimal', poseGuide: 'off' },
     ]) {
       expect((await post(body)).status, JSON.stringify(body)).toBe(409);
     }

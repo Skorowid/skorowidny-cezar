@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { PixelJob, PixelStyle } from '@open-mercato/cezar-api-client'
 
-import { PALETTES, TOOL_LABEL, editSourceOptions, frameAt, jobStyle, paletteOptions, parseItems, styledPayload, parseSheet, qaSummary, referenceOptions, styleFormDefaults, styleReferences, styleToolKey, tagSequence } from './pixel-studio-model'
+import { ANIMATE_FEEDBACK_DEFAULTS, PALETTES, animateFeedbackPayload, isPaletteUpload, keepsPaletteWithoutStyle, paletteLabel, TOOL_LABEL, editSourceOptions, frameAt, jobStyle, paletteOptions, parseItems, styledPayload, parseSheet, qaSummary, referenceOptions, styleFormDefaults, styleReferences, styleToolKey, tagSequence } from './pixel-studio-model'
 
 // Fork feature (docs/skorowidny-cezar/pixel-studio.md). Author: Skorowid.
 
@@ -153,3 +153,24 @@ describe('style profiles', () => {
   })
 })
 
+
+describe('pixel-studio feedback helpers', () => {
+  it('sends only animate options that differ from PixelForge defaults', () => {
+    expect(animateFeedbackPayload(ANIMATE_FEEDBACK_DEFAULTS)).toEqual({})
+    expect(animateFeedbackPayload({ body: 'blob', look: '  slime  ', motion: 'bounce', attachments: 'minimal', poseGuide: false })).toEqual({ body: 'blob', look: 'slime', motion: 'bounce', attachments: 'minimal', poseGuide: 'off' })
+    expect(animateFeedbackPayload({ ...ANIMATE_FEEDBACK_DEFAULTS, look: '   ' })).toEqual({})
+  })
+
+  it('recognises palette uploads, labels them and keeps them without a style', () => {
+    expect(isPaletteUpload('upload:a.gpl')).toBe(true)
+    expect(isPaletteUpload('upload:a.hex')).toBe(true)
+    expect(isPaletteUpload('upload:a.png')).toBe(false)
+    expect(isPaletteUpload('brinkrunners-v0')).toBe(false)
+    expect(paletteLabel('upload:a.gpl')).toBe('file: a.gpl')
+    expect(paletteLabel('endesga-32')).toBe('endesga-32')
+    expect(keepsPaletteWithoutStyle('upload:a.hex')).toBe(true)
+    expect(keepsPaletteWithoutStyle('pico-8')).toBe(true)
+    expect(keepsPaletteWithoutStyle('brinkrunners-v0')).toBe(false)
+    expect(paletteOptions('upload:a.gpl')).toContain('upload:a.gpl')
+  })
+})
