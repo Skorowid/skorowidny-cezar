@@ -75,3 +75,12 @@ describe('Pixel Studio job contract', () => {
     expect(pixelStyleListSchema.safeParse({ styles: [{ id: 'Bad Id', name: 'x', defaults: {}, references: [], tools: {} }], errors: [] }).success).toBe(false);
   });
 });
+
+describe('colour limit (D-211: up to 128 colours per element)', () => {
+  it('accepts 128 colours and rejects 129', () => {
+    const tile = { tool: 'tileset', lower: 'grass', upper: 'dirt path' };
+    expect(createPixelJobInputSchema.safeParse({ ...tile, colors: 128 }).success).toBe(true);
+    expect(createPixelJobInputSchema.safeParse({ ...tile, colors: 129 }).success).toBe(false);
+    expect(createPixelJobInputSchema.safeParse({ tool: 'vfx', description: 'neon spark', colors: 128 }).success).toBe(true);
+  });
+});

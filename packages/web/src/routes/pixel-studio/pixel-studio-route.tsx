@@ -804,7 +804,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
           )}
           <label className={FIELD}>
             Colors
-            {styleValue('colors') !== undefined ? <StyleValue label="Colors" value={styleValue('colors')!} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={4} max={64} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}
+            {styleValue('colors') !== undefined ? <StyleValue label="Colors" value={styleValue('colors')!} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={4} max={128} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}
           </label>
           <PaletteField value={palette} onChange={setPalette} />
           {
@@ -935,7 +935,7 @@ export function NewToolForm({ tool, jobs, onTool, onStarted, styleId: styleProp,
     {tool === 'rotate' && <label className={FIELD}>Direction<select aria-label="Direction" className={SELECT} value={direction} onChange={(e) => setDirection(e.target.value as typeof direction)}>{['south','south-west','west','north-west','north','north-east','east','south-east','all'].map((d) => <option key={d}>{d}</option>)}</select></label>}
     {(tool === 'resize' || tool === 'vfx') && <label className={FIELD}>Size<Input aria-label="Size" type="number" min={tool === 'vfx' ? 8 : 1} max={tool === 'vfx' ? 128 : 512} value={size} onChange={(e) => setSize(Number(e.target.value))} /></label>}
     {tool === 'vfx' && <label className={FIELD}>Frames<Input aria-label="Frames" type="number" min={4} max={16} value={frames} onChange={(e) => setFrames(Number(e.target.value))} /></label>}
-    {['isometric', 'platformer', 'tileset47', 'vfx'].includes(tool) && <label className={FIELD}>Colors{styleColors !== undefined ? <StyleValue label="Colors" value={styleColors} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={minColors} max={64} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}</label>}
+    {['isometric', 'platformer', 'tileset47', 'vfx'].includes(tool) && <label className={FIELD}>Colors{styleColors !== undefined ? <StyleValue label="Colors" value={styleColors} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={minColors} max={128} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}</label>}
     {['isometric', 'platformer', 'tileset47'].includes(tool) && <PaletteField value={palette} onChange={setPalette} />}
     <label className={FIELD}>Quality<select aria-label="Quality" className={SELECT} value={quality} onChange={(e) => setQuality(e.target.value as typeof quality)}><option value="hd">HD</option><option value="standard">standard</option></select></label>
     <label className={FIELD}>Outline<select aria-label="Outline" className={SELECT} value={outline} onChange={(e) => setOutline(e.target.value as typeof outline)}><option value="">Quality default</option>{['black','colored','selective','lineless'].map((v) => <option key={v}>{v}</option>)}</select></label>

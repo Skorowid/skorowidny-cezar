@@ -81,7 +81,8 @@ export const pixelJobListSchema = z.object({ jobs: z.array(pixelJobSchema), prob
 export type PixelJobList = z.infer<typeof pixelJobListSchema>;
 
 const size = z.number().int().min(16).max(168);
-const colors = z.number().int().min(4).max(64);
+/** D-211 (Brinkrunners): up to 128 colours per element; PixelForge accepts 2..128 */
+const colors = z.number().int().min(4).max(128);
 const backend = z.enum(['codex', 'gpu']);
 /** Lospec presets shipped with PixelForge (tools/pixelforge/pixelforge/palettes). */
 export const pixelPalettePresetSchema = z.enum(['endesga-32', 'resurrect-64', 'sweetie-16', 'pico-8', 'apollo']);
@@ -264,7 +265,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
   z.object({ tool: z.literal('tileset47'), ...terrain, ...newCommon }).strict(),
   z.object({ tool: z.literal('rotate'), reference: fileRef, direction: z.enum(['south','south-west','west','north-west','north','north-east','east','south-east','all']).default('east'), ...newCommon }).strict(),
   z.object({ tool: z.literal('resize'), reference: fileRef, size: z.number().int().min(1).max(512).default(48), ...newCommon }).strict(),
-  z.object({ tool: z.literal('vfx'), description: z.string().min(3).max(2000), frames: z.number().int().min(4).max(16).default(8), size: z.number().int().min(8).max(128).default(48), colors: z.number().int().min(2).max(64).default(16), ...newCommon }).strict(),
+  z.object({ tool: z.literal('vfx'), description: z.string().min(3).max(2000), frames: z.number().int().min(4).max(16).default(8), size: z.number().int().min(8).max(128).default(48), colors: z.number().int().min(2).max(128).default(16), ...newCommon }).strict(),
   z.object({ tool: z.literal('interpolate'), start: fileRef.optional(), end: fileRef.optional(), sheet: fileRef.optional(), sheetJson: fileRef.optional(), instruction: z.string().max(2000).optional(), inbetweens: z.number().int().min(1).max(14).default(1), ...newCommon }).strict().refine((x) => Boolean((x.start && x.end && !x.sheet && !x.sheetJson) || (!x.start && !x.end && x.sheet && x.sheetJson && x.instruction?.trim())), 'provide start and end or a sheet, its JSON and an instruction'),
   model3dJob,
 
