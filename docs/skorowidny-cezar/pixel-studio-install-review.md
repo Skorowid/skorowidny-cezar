@@ -159,3 +159,25 @@ Pixel Studio. To wymaga decyzji właściciela (Q-PSI-2).
 | Q-PSI-2 | Czy Pixel Studio ma działać także na VM (wymaga konfiguracji PixelForge tam), czy na VM tylko release cezara? | NON-BLOCKING |
 | Q-PSI-3 | Poprawić N1–N5 przed scaleniem, czy jako osobny slice po instalacji? Rekomendacja: N1 i N5 przed, reszta po. | NON-BLOCKING |
 | Q-PSI-4 | Okno restartu `cezar.service`. | BLOCKING dla kroku 7 |
+
+## 7. Decyzje właściciela i stan na 2026-12-03
+
+Odpowiedzi właściciela z 2026-12-03, zestawione ze stanem odczytanym tego samego dnia (git, `deployments.log`, ssh `vm-cezar`).
+
+| ID | Decyzja | Stan | Dowód |
+|---|---|---|---|
+| Q-PSI-1 | scalić razem przez `feat/pixel-studio-model3d` | wykonane (zanim padła odpowiedź) | `0e66b680` jest przodkiem `origin/skorowidny/main` `73e21599` (15 commitów od `7609f81d`) |
+| Q-PSI-3 | wszystkie N1–N5 poprawić przed scaleniem | wykonane | `3ca91c8a` „review N1-N5 - temp anchors, stop timed-out worker, cache failures, one fit per project”, do tego `863dc4b0` i `5301e48e` (zatrzymanie całego drzewa procesów po timeout); wpis w `changes.md` |
+| Q-PSI-4 | restart po zakończeniu zadań | wykonane lokalnie | `deployments.log`: `2026-12-01T09:42 switch to 5c1a5621: health=200`; `cezar-local` wskazuje dziś `releases/73e21599`, ale w `deployments.log` nie ma wpisu o tym przełączeniu; health 200 |
+| Q-PSI-2 | pełne Pixel Studio na VM | częściowo | VM: wdrożone `5c1a5621` (VERIFIED 2026-12-01), `pixel-studio.json` wskazuje kopię PixelArt, katalog `pixelforge/model3d` jest, `node` v24.21.0 jest na PATH usługi, Chromium 1248 jest; **brak `renderer3d/node_modules`** (nikt nie uruchomił `npm ci`) |
+
+Bramka B3 jest spełniona lokalnie: PixelArt `main` `7c2ae2161` ma `model3d`, a `renderer3d/node_modules/three` jest zainstalowane.
+Bramek B1/B2 nie powtarzałem w tym przeglądzie.
+
+Co zostało do Q-PSI-2 (instalacja na innej maszynie, wymaga zgody właściciela):
+1. `cd ~/ai-projects/PixelArt_Skorowid_Games/tools/pixelforge/renderer3d && npm ci`.
+2. `.venv/bin/python -c "from pixelforge.model3d.render import renderer_ready; print(renderer_ready())"` → `None`.
+3. Opcjonalnie wdrożyć na VM `73e21599` (teraz jest tam `5c1a5621`; różnica to dwa commity Pixel Studio z 2026-12-02). Standardową procedurą VM, w oknie bez działających zadań.
+4. Weryfikacja według planu PixelArt §4 (sedan, dryf ≤ 2 px).
+
+Lokalnie do uzupełnienia jest tylko wpis `switch to 73e21599` w `deployments.log`.
