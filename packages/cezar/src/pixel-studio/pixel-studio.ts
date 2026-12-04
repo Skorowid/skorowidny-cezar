@@ -1,3 +1,4 @@
+import { createFormaJob } from './forma.ts';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, statSync, accessSync, constants, readdirSync, readFileSync } from 'node:fs';
@@ -237,7 +238,7 @@ const rawJobSchema = z.object({
   schema: z.literal('pixelforge.job/1'),
   id: z.string(),
   tool: pixelJobToolSchema,
-  backend: z.enum(['codex', 'gpu']),
+  backend: z.enum(['codex', 'gpu', 'forma']),
   status: pixelJobStatusSchema,
   created: z.string(),
   updated: z.string(),
@@ -254,7 +255,7 @@ function toPixelJob(raw: z.infer<typeof rawJobSchema>): PixelJob {
   const o = raw.outputs;
   const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
   const outputs: PixelJob['outputs'] = {};
-  for (const key of ['sheet', 'json', 'aseprite', 'palette', 'preview', 'turn', 'hero_compare', 'mesh', 'fit'] as const) {
+  for (const key of ['sheet', 'json', 'aseprite', 'palette', 'preview', 'turn', 'hero_compare', 'mesh', 'fit', 'model', 'source'] as const) {
     const v = str(o[key]);
     if (v) outputs[key] = v;
   }
@@ -307,6 +308,8 @@ export function jobDirFor(projectRoot: string, jobId: string): string {
 }
 
 const FILE_TYPES: Record<string, string> = {
+  '.glb': 'model/gltf-binary',
+  '.forma': 'text/plain',
   '.png': 'image/png',
   '.gif': 'image/gif',
   '.json': 'application/json',
@@ -598,6 +601,10 @@ export interface TrackedJob extends StartedJob {
 /** `startJob` for callers that must wait for the worker itself (the building paint queue: one worker at a time). */
 export async function startJobTracked(install: PixelForgeInstall, projectRoot: string, input: CreatePixelJobInput & Record<string, unknown>, timeoutMs?: number): Promise<TrackedJob> {
   const root = jobsDir(projectRoot);
+  if (input.tool === 'forma') {
+    try { return { ...await createFormaJob(root, input, timeoutMs), exited: Promise.resolve(), stop: async () => true }; }
+    catch (error) { throw new PixelStudioRefusal(error instanceof Error ? error.message : 'Forma failed', 409); }
+  }
   await mkdir(root, { recursive: true });
   const arg: Record<string, unknown> = { ...input, queue: join(projectRoot, 'gpu-queue') };
   const safeUpload = (name: string) => safeUploadPath(projectRoot, name);
@@ -677,6 +684,7 @@ export const MODEL3D_CREATE_MS = 300_000;
 /** Re-run post-processing (done/generated jobs) or collect a GPU job; waits for completion. */
 export async function runWorker(install: PixelForgeInstall, projectRoot: string, mode: 'process' | 'collect', jobId: string): Promise<PixelJob> {
   const dir = jobDirFor(projectRoot, jobId);
+  if ((await readJob(dir)).tool === 'forma') throw new PixelStudioRefusal('Forma models cannot use PixelForge processing', 400);
   try {
     await execTree(install.python, ['-I', '-c', WORKER, install.pkg, mode, jobsDir(projectRoot), JSON.stringify({ jobId, queue: join(projectRoot, 'gpu-queue') })], {
       cwd: projectRoot,
@@ -696,6 +704,7 @@ export async function exportPixelJob(install: PixelForgeInstall, projectRoot: st
   const root = await realpath(jobsDir(projectRoot));
   if (!dir.startsWith(root + sep)) throw new PixelStudioRefusal('job outside the library', 400);
   const job = await readJob(dir);
+  if (job.tool === 'forma') throw new PixelStudioRefusal('Download the Forma GLB model directly', 400);
   if (job.status !== 'done') throw new PixelStudioRefusal('only finished jobs can be exported', 409);
   for (const path of [job.outputs.sheet, job.outputs.json]) {
     if (path) await resolveJobFile(projectRoot, jobId, path);

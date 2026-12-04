@@ -47,6 +47,7 @@
     "@clack/prompts": "^0.11.0",
     "@hono/node-server": "^1.13.0",
     "dotenv": "^16.6.1",
+    "forma-3d": "0.4.5",
     "hono": "^4.6.0",
     "proper-lockfile": "4.1.2",
     "smol-toml": "^1.7.0",

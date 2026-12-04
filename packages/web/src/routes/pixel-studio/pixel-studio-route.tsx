@@ -40,6 +40,7 @@ import {
   type StyleFormDefaults,
 } from './pixel-studio-model'
 import { Building3dForm } from './pixel-studio-building3d-form'
+import { FormaForm } from './pixel-studio-forma-form'
 import { Model3dForm, Model3dJobPanel } from './pixel-studio-model3d-form'
 
 /**
@@ -188,7 +189,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
       {typeof job.params.description === 'string' && <p className="text-ui text-muted-foreground">{job.params.description}</p>}
       <JobStyleLine job={job} />
       {job.error && <p role="alert" className="text-ui text-destructive">{job.error}</p>}
-      {isBusy(job) && <p className="text-ui text-soft-foreground">Working… Codex draws in 1–3 minutes per step; this page refreshes by itself.</p>}
+      {isBusy(job) && <p className="text-ui text-soft-foreground">{job.tool === 'forma' ? 'Forma tworzy model…' : 'Working… Codex draws in 1–3 minutes per step; this page refreshes by itself.'}</p>}
 
       {job.status === 'done' && sheet.data && job.outputs.sheet && (job.tool === 'character8' || job.tool === 'animate') && (
         <SpritePlayer sheet={sheet.data} src={pixelJobFileUrl(job.id, job.outputs.sheet)} />
@@ -212,7 +213,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
       )}
 
       <div className="flex flex-wrap gap-2">
-        {(['aseprite', 'sheet', 'json', 'palette'] as const).map((k) =>
+        {(['aseprite', 'sheet', 'json', 'palette', 'model', 'source', 'preview'] as const).map((k) =>
           job.outputs[k] ? (
             <Button key={k} asChild variant="outline" size="xs">
               <a href={pixelJobFileUrl(job.id, job.outputs[k] ?? '')} download>
@@ -222,7 +223,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
             </Button>
           ) : null,
         )}
-        {(job.status === 'done' || job.status === 'generated') && (
+        {job.tool !== 'forma' && (job.status === 'done' || job.status === 'generated') && (
           <Button variant="outline" size="xs" disabled={reprocess.isPending} onClick={() => reprocess.mutate()}>
             <RefreshCwIcon aria-hidden="true" /> Re-process
           </Button>
@@ -238,7 +239,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
           </Button>
         )}
       </div>
-      {job.status === 'done' && <div className="flex flex-wrap items-center gap-2">
+      {job.status === 'done' && job.tool !== 'forma' && <div className="flex flex-wrap items-center gap-2">
         <label className={FIELD}>Export format
           <select aria-label="Export format" className={SELECT} value={format} onChange={(e) => setFormat(e.target.value as typeof format)}>
             <option value="web">Web</option>
@@ -618,6 +619,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
     (tool === 'edit' && !sourceUpload && sources.length === 0) ||
     (tool === 'ui' && parseItems(items).length === 0)
 
+  if (tool === 'forma') return <FormaForm onTool={setTool} onStarted={onStarted} />
   if (tool === 'model3d') {
     return <Model3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
   }
@@ -640,7 +642,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
             <option value="image">Scene, map or object</option>
             <option value="ui">UI elements</option>
             <option value="edit">Edit / inpaint an image</option>
-            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d', 'building3d'] as const).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}
+            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d', 'building3d', 'forma'] as const).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}
           </select>
         </label>
         <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />

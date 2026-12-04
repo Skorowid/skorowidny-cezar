@@ -92,6 +92,22 @@ describe('Pixel Studio API', () => {
     expect([400, 404]).toContain((await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs/..%2Fx')).status);
   });
 
+  it('creates a Forma job over HTTP and serves its model with the correct MIME', async () => {
+    await apiRequest(app, '/api/v1/workspace/pixel-studio', json('PUT', { home: forge }));
+    const response = await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs', json('POST', {tool:'forma',code:'part = box(1, 1, 1)'}));
+    expect(response.status).toBe(201);
+    const {jobId,status} = await response.json() as {jobId:string;status:string};
+    expect(status).toBe('done');
+    const job = pixelJobSchema.parse(await (await apiRequest(app, `/api/v1/p/repo/pixel-studio/jobs/${jobId}`)).json());
+    expect(job.backend).toBe('forma');
+    const glb = await apiRequest(app, `/api/v1/p/repo/pixel-studio/jobs/${jobId}/file?path=out/model.glb`);
+    expect(glb.status).toBe(200);
+    expect(glb.headers.get('content-type')).toBe('model/gltf-binary');
+    expect(Buffer.from(await glb.arrayBuffer()).subarray(0,4).toString()).toBe('glTF');
+    process.env.CEZ_REMOTE='1';
+    expect((await apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs', json('POST', {tool:'forma',code:'part = box(1, 1, 1)'}))).status).toBe(409);
+  },20_000);
+
   it('validates new jobs and refuses them while PixelForge is not configured', async () => {
     const post = (body: unknown) => apiRequest(app, '/api/v1/p/repo/pixel-studio/jobs', json('POST', body));
     expect((await post({ tool: 'sculpt' })).status).toBe(400);

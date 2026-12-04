@@ -331,3 +331,33 @@ Finished jobs offer Export to web, Godot or Unity; tileset, platformer and tiles
 Verification: contract, server/API and web tests cover each added tool, styles, file references and export. Set `PIXELFORGE_TEST_PKG` to the current checkout's `tools/pixelforge` directory to enable the real-CLI integration tests, which use the PixelForge venv at `~/ai-projects/PixelArt_Skorowid_Games/.venv`.
 
 Verification evidence and limitations: [pixel-studio-verification.md](pixel-studio-verification.md).
+
+
+## Forma production (FORMA-02, 2026-12-04)
+
+Owner: Skorowid. Approved request: add Forma as another production choice and test the integration.
+Generate → **Model 3D — Forma** accepts a model name and an editable Forma-Pipe project (a working example is supplied).
+Agents can prepare the script; this form does not translate natural language into a model.
+It produces a complete named GLB scene, a 512 px isometric PNG preview, the original `.forma` source and geometry JSON
+in the existing library. These are 3D assets, not finished pixel-art strips. The existing model3d/paint-over tool is unchanged;
+a GLB-to-PixelForge semantic adapter is not provided by this option.
+
+Technical decision TD-FORMA-02: use `forma-3d@0.4.5` (pinned runtime WASM dependency, no runtime downloads) through a
+separate Node process, rather than a daemon or a global native executable. This keeps the established TypeScript stack,
+works without a Rust toolchain, and does not add a renderer to the browser. The process has a 60 s timeout (SIGKILL),
+256 MiB JS heap and 512 MiB maximum WASM memory; one Forma job at a time per cockpit process. Other tools keep their
+existing lifecycle. A completed Forma request returns 201 with its terminal status; malformed geometry becomes a failed
+library job with the source preserved. Concurrent requests return 409. Invalid input returns 400. The normal local-machine
+capability guard and configured Pixel Studio requirement remain in force.
+
+The shared contract adds tool/backend `forma` and optional outputs `model`/`source`. Job input: `code` 1–32000 characters,
+`description` 1–200 (default `Forma model`), `size` 256/512/1024 (default 512), `view` quad/front/back/right/left/top/iso
+(default iso). Extra controls are rejected. WASM has no host filesystem import bridge. GLB/source downloads use the
+existing confined job-file endpoint, with `model/gltf-binary` and `text/plain` MIME. Sprite reprocessing/export are refused
+for Forma on the server and hidden in its viewer. Geometry QA is not pixel-art acceptance.
+
+Implementation: `packages/cezar/src/pixel-studio/forma.ts`, shared `pixel-studio.ts` contract, and
+`packages/web/src/routes/pixel-studio/pixel-studio-forma-form.tsx`.
+Tests: `npm test -- packages/cezar/src/pixel-studio packages/cezar/src/server/pixel-studio-api.test.ts packages/web/src/routes/pixel-studio --maxWorkers=2`.
+Real engine checks cover multi-part GLB, PNG dimensions, source preservation, invalid/empty/file-import scripts,
+timeout, contention, library parsing, downloads, HTTP integration, remote refusal and form submission.

@@ -95,6 +95,7 @@ export const TOOL_LABEL: Record<PixelJob['tool'], string> = {
   vfx: 'Visual effect',
   tileset47: 'Wang 47 tileset',
   model3d: 'Model 3D -> klatki',
+  forma: 'Model 3D — Forma',
 }
 
 /** Generate tools: every job tool plus "Budynek 3D -> sciany" (PS-13), which runs steps rather than one job. */
@@ -122,7 +123,7 @@ export function referenceOptions(jobs: readonly PixelJob[]): Array<{ value: stri
 
 /** QA metrics worth showing, in a stable order. */
 export function qaSummary(qa: Record<string, unknown>): Array<[string, string]> {
-  const keys = ['frames', 'tiles', 'colors', 'anchor_spread_px', 'height_spread_px', 'seam_errors_after', 'pitch']
+  const keys = ['parts', 'elapsed_ms', 'frames', 'tiles', 'colors', 'anchor_spread_px', 'height_spread_px', 'seam_errors_after', 'pitch']
   return keys.filter((k) => qa[k] !== undefined).map((k) => [k.replace(/_/g, ' '), String(qa[k])])
 }
 

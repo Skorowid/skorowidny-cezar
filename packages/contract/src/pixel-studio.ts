@@ -43,7 +43,7 @@ export type SetPixelStudioHomeInput = z.infer<typeof setPixelStudioHomeInputSche
 export const setPixelStudioProjectInputSchema = z.object({ connected: z.boolean() }).strict();
 export type SetPixelStudioProjectInput = z.infer<typeof setPixelStudioProjectInputSchema>;
 
-export const pixelJobToolSchema = z.enum(['character8', 'animate', 'tileset', 'image', 'ui', 'edit', 'isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d']);
+export const pixelJobToolSchema = z.enum(['character8', 'animate', 'tileset', 'image', 'ui', 'edit', 'isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d', 'forma']);
 export type PixelJobTool = z.infer<typeof pixelJobToolSchema>;
 export const pixelJobStatusSchema = z.enum(['queued', 'generating', 'generated', 'processing', 'done', 'failed']);
 export type PixelJobStatus = z.infer<typeof pixelJobStatusSchema>;
@@ -52,7 +52,7 @@ export type PixelJobStatus = z.infer<typeof pixelJobStatusSchema>;
 export const pixelJobSchema = z.object({
   id: z.string(),
   tool: pixelJobToolSchema,
-  backend: z.enum(['codex', 'gpu']),
+  backend: z.enum(['codex', 'gpu', 'forma']),
   status: pixelJobStatusSchema,
   created: z.string(),
   updated: z.string(),
@@ -69,6 +69,8 @@ export const pixelJobSchema = z.object({
     hero_compare: z.string().optional(),
     mesh: z.string().optional(),
     fit: z.string().optional(),
+    model: z.string().optional(),
+    source: z.string().optional(),
   }),
   qa: z.record(z.string(), z.unknown()),
   error: z.string().nullable(),
@@ -177,6 +179,7 @@ const model3dJob = z.object({
 }).strict();
 
 export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
+  z.object({ tool: z.literal('forma'), code: z.string().trim().min(1).max(32000), description: z.string().trim().min(1).max(200).default('Forma model'), size: z.union([z.literal(256), z.literal(512), z.literal(1024)]).default(512), view: z.enum(['quad', 'front', 'back', 'right', 'left', 'top', 'iso']).default('iso') }).strict(),
   z.object({
     tool: z.literal('character8'),
     description: z.string().min(3).max(2000),
@@ -271,7 +274,7 @@ export const createPixelJobInputSchema = z.discriminatedUnion('tool', [
 
 ]).superRefine((input, ctx) => {
   const palette = (input as { palette?: string }).palette;
-  if (palette !== undefined && !input.style && !isPixelPaletteUpload(palette) && !pixelPalettePresetSchema.safeParse(palette).success) {
+  if (palette !== undefined && !("style" in input && input.style) && !isPixelPaletteUpload(palette) && !pixelPalettePresetSchema.safeParse(palette).success) {
     ctx.addIssue({ code: 'custom', path: ['palette'], message: `palette must be one of ${pixelPalettePresetSchema.options.join(', ')} or an uploaded .gpl/.hex file unless a style is set` });
   }
   if (input.tool === 'model3d' && input.anchors.template !== undefined && input.anchors.template !== input.template) {

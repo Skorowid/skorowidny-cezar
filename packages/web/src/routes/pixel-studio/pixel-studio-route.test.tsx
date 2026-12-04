@@ -235,3 +235,23 @@ describe('project Style select', () => {
   })
 })
 
+
+
+it('selects Forma, submits its source and opens the produced library job', async () => {
+  const onStarted=vi.fn()
+  render(<QueryClientProvider client={createQueryClient()}><Generate jobs={[]} onStarted={onStarted} /></QueryClientProvider>)
+  fireEvent.change(screen.getByLabelText('Tool'),{target:{value:'forma'}})
+  fireEvent.change(screen.getByLabelText('Projekt Forma'),{target:{value:'part = box(1, 1, 1)'}})
+  fireEvent.click(screen.getByRole('button',{name:'Utwórz model'}))
+  await waitFor(()=>expect(create).toHaveBeenCalledWith({tool:'forma', description:'Rekwizyt 3D', code:'part = box(1, 1, 1)',size:512,view:'iso'}))
+  await waitFor(()=>expect(onStarted).toHaveBeenCalledWith('new-job'))
+})
+it('shows Forma model downloads without sprite processing or sprite export',()=>{
+  const forma: PixelJob={...job,tool:'forma',backend:'forma',outputs:{model:'out/model.glb',source:'out/source.forma',preview:'out/preview.png'}}
+  render(<QueryClientProvider client={createQueryClient()}><JobViewer job={forma} /></QueryClientProvider>)
+  expect(screen.getByRole('link',{name:'model'}).getAttribute('href')).toContain('model.glb')
+  expect(screen.getByRole('link',{name:'source'})).toBeTruthy()
+  expect(screen.getByRole('img',{name:'Model 3D — Forma preview'})).toBeTruthy()
+  expect(screen.queryByRole('button',{name:'Re-process'})).toBeNull()
+  expect(screen.queryByLabelText('Export format')).toBeNull()
+})

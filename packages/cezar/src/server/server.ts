@@ -3576,7 +3576,7 @@ export function createApp(deps: ServerDeps) {
       try {
         const install = await pixelInstall();
         let input = c.req.valid('json');
-        if (input.style) {
+        if ('style' in input && input.style) {
           // An old PixelForge would read an unknown style id as a reference image path: check first.
           const style = assertKnownPixelStyle(await listPixelStyles(install, c.get('project').root), input.style);
           // Schema defaults the browser did not send must not override the style's own values.
