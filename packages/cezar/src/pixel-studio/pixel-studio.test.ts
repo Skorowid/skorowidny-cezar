@@ -336,3 +336,12 @@ describe('standalone Pixel Studio checkout', () => {
     expect(pixelEntry(installFor(standalone), repo).args).toContain(join(standalone, 'mcp_launcher.py'));
   });
 });
+
+// No Python installation needed: fail before exporting or creating output directories.
+it('rejects failed or malformed QA on completed jobs before exporting', async () => {
+  for (const [id, qa] of [['failed', { passed: false }], ['text', { passed: 'true' }], ['null', { passed: null }]] as const) {
+    writeJob(jobsDir(repo), id, { qa });
+    await expect(exportPixelJob(installFor(forge), repo, id, 'web')).rejects.toMatchObject({ status: 409 });
+    expect(existsSync(join(jobsDir(repo), id, 'export'))).toBe(false);
+  }
+});

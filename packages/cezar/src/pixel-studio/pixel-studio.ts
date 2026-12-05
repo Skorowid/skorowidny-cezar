@@ -479,6 +479,9 @@ export async function exportPixelJob(install: PixelForgeInstall, projectRoot: st
   if (!dir.startsWith(root + sep)) throw new PixelStudioRefusal('job outside the library', 400);
   const job = await readJob(dir);
   if (job.status !== 'done') throw new PixelStudioRefusal('only finished jobs can be exported', 409);
+  if ('passed' in job.qa && job.qa.passed !== true) {
+    throw new PixelStudioRefusal('export requires passed QA; completion is not acceptance', 409);
+  }
   for (const path of [job.outputs.sheet, job.outputs.json]) {
     if (path) await resolveJobFile(projectRoot, jobId, path);
   }
