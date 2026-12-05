@@ -571,5 +571,8 @@ describe('autonomous mode nudges at turn end instead of parking (#autonomous)', 
     const prefix = /AUTONOMOUS_NUDGE_PREFIX = '([^']+)'/.exec(mock)?.[1];
     expect(prefix, 'mock-claude.mjs no longer declares AUTONOMOUS_NUDGE_PREFIX').toBeTruthy();
     expect(AUTONOMOUS_NUDGE.startsWith(String(prefix))).toBe(true);
+    expect(AUTONOMOUS_NUDGE).toContain("automated cockpit reminder");
+    expect(AUTONOMOUS_NUDGE).toContain("does not revoke an explicit pause");
+    expect(AUTONOMOUS_NUDGE).toContain("including one relayed by your supervising task");
   });
 });

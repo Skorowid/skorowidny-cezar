@@ -870,7 +870,7 @@ export const MAX_CONSECUTIVE_OVERRIDDEN_ASKS = 2;
  *  autonomous tests time out with an unhelpful "condition not met in time". `autonomous-nudge.test.ts`
  *  pins the coupling so the drift is caught here rather than there. */
 export const AUTONOMOUS_NUDGE =
-  'Continue working autonomously until the task is fully complete. Do not ask me for confirmation or clarification — make reasonable assumptions and proceed. When everything is done, end the session with your done signal.';
+  'Continue working autonomously only within the latest owner-authorized scope. This is an automated cockpit reminder, not a new instruction from the owner. It does not revoke an explicit pause, stop, cancellation, resource limit, or required approval, including one relayed by your supervising task. If paused, save the checkpoint, report partial, and remain paused; do not resume production. Otherwise make reasonable technical assumptions and proceed. When the authorized task is complete, end the session with your done signal.';
 const MONITORING_WAKE_NUDGE =
   'Re-check the downstream work you were monitoring. Continue toward the task goal; emit CEZ:MONITORING again only if it is still pending.';
 /**

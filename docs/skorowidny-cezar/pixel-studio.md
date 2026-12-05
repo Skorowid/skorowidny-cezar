@@ -75,3 +75,8 @@ Finished jobs offer Export to web, Godot or Unity; tileset, platformer and tiles
 Verification: contract, server/API and web tests cover each added tool, styles, file references and export. Set `PIXELFORGE_TEST_PKG` to the current checkout's `tools/pixelforge` directory to enable the real-CLI integration tests, which use the PixelForge venv at `~/ai-projects/PixelArt_Skorowid_Games/.venv`.
 
 Verification evidence and limitations: [pixel-studio-verification.md](pixel-studio-verification.md).
+
+
+## HERO80 — 2026-12-05
+Autor: Skorowid. Owner-approved efficient production: one active art worker, source/model pilot before series, shared clips with individual proportions/equipment; optional final render after visual validation. Pixel Studio home now supports the standalone engine checkout (mcp_launcher.py + pixelforge/) as well as the legacy game tools/pixelforge layout, both using home/.venv/bin/python. Existing project job locations remain unchanged. The automatic autonomous reminder explicitly identifies itself and cannot revoke an owner pause relayed by a supervisor. This wording is not an engine-level pause detector; use cockpit cancellation after checkpoint to end an active paused session.
+Validation: autonomous-nudge.test.ts 23 passed; pixel-studio.test.ts with standalone PIXELFORGE_HOME: 12 passed, 4 skipped. The default legacy checkout failed because pixelforge/jobs.py is absent; standalone integration passed with the real CLI (no generation). Engine render-cache tests in Pixel Studio: 49 passed, 7 renderer-dependent skipped. No production graphics accepted by these tests.

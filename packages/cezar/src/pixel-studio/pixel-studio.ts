@@ -55,7 +55,8 @@ export interface PixelForgeInstall {
 }
 
 export function installFor(home: string): PixelForgeInstall {
-  const pkg = join(home, 'tools', 'pixelforge');
+  const pkg = existsSync(join(home, 'mcp_launcher.py')) && existsSync(join(home, 'pixelforge'))
+    ? home : join(home, 'tools', 'pixelforge');
   return { home, pkg, launcher: join(pkg, 'mcp_launcher.py'), python: join(home, '.venv', 'bin', 'python') };
 }
 

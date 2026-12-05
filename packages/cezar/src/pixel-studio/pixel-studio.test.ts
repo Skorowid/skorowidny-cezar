@@ -320,3 +320,19 @@ describe.skipIf(!currentPkg || !existsSync(join(realHome, '.venv', 'bin', 'pytho
     await expect(exportPixelJob(install, repo, 'done', 'web')).rejects.toMatchObject({ status: 400 });
   }, 60_000);
 });
+
+
+describe('standalone Pixel Studio checkout', () => {
+  it('uses the standalone package while retaining legacy installs', async () => {
+    const standalone = join(base, 'standalone');
+    mkdirSync(join(standalone, 'pixelforge'), { recursive: true });
+    mkdirSync(join(standalone, '.venv', 'bin'), { recursive: true });
+    writeFileSync(join(standalone, 'mcp_launcher.py'), '');
+    writeFileSync(join(standalone, '.venv', 'bin', 'python'), '');
+    expect(installFor(standalone).pkg).toBe(standalone);
+    expect(installFor(forge).pkg).toBe(join(forge, 'tools', 'pixelforge'));
+    await setPixelHome(pixelStudioPaths(home), standalone);
+    expect(await readPixelHome(pixelStudioPaths(home))).toBe(standalone);
+    expect(pixelEntry(installFor(standalone), repo).args).toContain(join(standalone, 'mcp_launcher.py'));
+  });
+});
