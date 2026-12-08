@@ -8,6 +8,7 @@ import {
   installFor,
   exportPixelJob,
   isOurPixelEntry,
+  isPixelLauncher,
   jobsDir,
   listJobs,
   pixelEntry,
@@ -334,6 +335,44 @@ describe('standalone Pixel Studio checkout', () => {
     await setPixelHome(pixelStudioPaths(home), standalone);
     expect(await readPixelHome(pixelStudioPaths(home))).toBe(standalone);
     expect(pixelEntry(installFor(standalone), repo).args).toContain(join(standalone, 'mcp_launcher.py'));
+  });
+
+  it('connects, recognises and disconnects the standalone entry (MOB-23b)', async () => {
+    const standalone = join(base, 'standalone');
+    mkdirSync(join(standalone, 'pixelforge'), { recursive: true });
+    mkdirSync(join(standalone, '.venv', 'bin'), { recursive: true });
+    writeFileSync(join(standalone, 'mcp_launcher.py'), '');
+    writeFileSync(join(standalone, '.venv', 'bin', 'python'), '');
+    const paths = pixelStudioPaths(home);
+    await setPixelHome(paths, standalone);
+    await setProjectPixelStudio(paths, repo, true);
+    const file = () => JSON.parse(readFileSync(join(repo, '.ai/cezar/mcp.local.json'), 'utf8'));
+    expect(isOurPixelEntry(file().mcpServers.pixelforge)).toBe(true);
+    const status = await readPixelStudioStatus(paths, [{ id: 'r', name: 'r', root: repo, missing: false }], true, { PATH: '' });
+    expect(status.projects[0]?.status).toBe('connected');
+    // A project still on the legacy game entry follows the new home without being refused as foreign.
+    await setPixelHome(paths, forge);
+    await setProjectPixelStudio(paths, repo, true);
+    await setPixelHome(paths, standalone);
+    await setProjectPixelStudio(paths, repo, true);
+    expect(file().mcpServers.pixelforge.args[1]).toBe(join(standalone, 'mcp_launcher.py'));
+    await setProjectPixelStudio(paths, repo, false);
+    expect(file().mcpServers.pixelforge).toBeUndefined();
+  });
+});
+
+describe('isPixelLauncher', () => {
+  it('accepts the legacy layout and the standalone launcher with its own venv python', () => {
+    expect(isPixelLauncher('python', join('/g', 'tools', 'pixelforge', 'mcp_launcher.py'))).toBe(true);
+    expect(isPixelLauncher(join('/ps', '.venv', 'bin', 'python'), join('/ps', 'mcp_launcher.py'))).toBe(true);
+  });
+
+  it('rejects other launchers, foreign pythons and relative paths', () => {
+    expect(isPixelLauncher('python', join('/ps', 'mcp_launcher.py'))).toBe(false);
+    expect(isPixelLauncher(join('/other', '.venv', 'bin', 'python'), join('/ps', 'mcp_launcher.py'))).toBe(false);
+    expect(isPixelLauncher(join('/ps', '.venv', 'bin', 'python'), join('/ps', 'evil.py'))).toBe(false);
+    expect(isPixelLauncher(join('.venv', 'bin', 'python'), 'mcp_launcher.py')).toBe(false);
+    expect(isOurPixelEntry({ command: join('/ps', '.venv', 'bin', 'python'), args: [join('/ps', 'mcp_launcher.py')] })).toBe(false);
   });
 });
 

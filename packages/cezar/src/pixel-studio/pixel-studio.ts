@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, openSync, closeSync, statSync, accessSync, constants } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
@@ -118,8 +118,19 @@ export function isOurPixelEntry(entry: unknown): boolean {
     e.args.length === 2 &&
     e.args[0] === '-I' &&
     typeof e.args[1] === 'string' &&
-    e.args[1].endsWith(`${sep}tools${sep}pixelforge${sep}mcp_launcher.py`)
+    isPixelLauncher(e.command, e.args[1])
   );
+}
+
+/**
+ * The two layouts installFor accepts: the game checkout (`<home>/tools/pixelforge/mcp_launcher.py`) and the
+ * standalone pixel-studio checkout (`<home>/mcp_launcher.py` started by `<home>/.venv/bin/python`). The standalone
+ * form is recognised only with its own venv python, so an arbitrary `mcp_launcher.py` is not taken over (MOB-23b, PS-4).
+ */
+export function isPixelLauncher(command: string, launcher: string): boolean {
+  if (launcher.endsWith(`${sep}tools${sep}pixelforge${sep}mcp_launcher.py`)) return true;
+  if (!isAbsolute(launcher) || basename(launcher) !== 'mcp_launcher.py') return false;
+  return command === join(dirname(launcher), '.venv', 'bin', 'python');
 }
 
 export function onPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
