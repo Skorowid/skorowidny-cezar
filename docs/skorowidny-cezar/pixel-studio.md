@@ -83,3 +83,6 @@ Validation: autonomous-nudge.test.ts 23 passed; pixel-studio.test.ts with standa
 
 ### Bramka eksportu — 2026-12-05
 Autor: Skorowid. Decyzja właściciela HERO80: poprawić proces przed dalszą produkcją. `done` nie dowodzi zaliczenia QA: jeśli job.qa zawiera passed, eksport wymaga dokładnie true. Brak pola w starszych narzędziach zachowuje zgodność. Schemat biblioteki nie obsługuje jeszcze model3d; nie jest to wdrożenie jego eksportu. Test pixel-studio.test.ts:13pass4skip; nowy test działa bez instalacji Pythona i potwierdza brak utworzenia eksportu dla false/string/null. Generowanie postaci kontroluje polityka projektu w PixelForge; pozostaje paused.
+
+## MOB-23b — 2026-12-08
+Autor: Skorowid. `isOurPixelEntry` recognises the standalone entry `<home>/.venv/bin/python -I <home>/mcp_launcher.py` (pixel-studio checkout) as well as the legacy `.../tools/pixelforge/mcp_launcher.py`; a standalone-named launcher started by another python stays foreign. Tests: pixel-studio.test.ts (`isPixelLauncher`, standalone connect/status/disconnect).
