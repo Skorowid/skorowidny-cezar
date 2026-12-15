@@ -47,6 +47,13 @@ describe('cez task', () => {
     expect(h.out[0]).toContain('dispatched child-1 on branch cez/child1');
   });
 
+  it('passes an explicit account through to the validated dispatch body', async () => {
+    const h = harness({ status: 201, body: { id: 'child-1', branch: 'cez/child1' } });
+    const code = await runTaskCommand(['create', 'Review', '--account', 'work'], env, h.io);
+    expect(code).toBe(0);
+    expect(JSON.parse(String(h.calls[0]?.init?.body)).account).toBe('work');
+  });
+
   it('create surfaces a refusal with the server’s reason and a non-zero exit', async () => {
     const h = harness({ status: 409, body: { error: 'no budget left' } });
     expect(await runTaskCommand(['create', 'x'], env, h.io)).toBe(1);

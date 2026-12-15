@@ -6,6 +6,10 @@
 
 `fork/upstream.json` identyfikuje ostatnią w pełni zintegrowaną bazę upstream. Od 2026-11-27 jest nią zweryfikowany tag wydania `v0.19.0` (`7225a3db990d7fc2a09525b6148e8e9001a8c1e2`). Pole `deviations` zapisuje świadome odstępstwa od zintegrowanej zawartości i ich przyczyny; odstępstwo wyjaśniające różnicę wersji zawiera `package_version_at_baseline`, `package_version` i `reason`. Porównania: `--upstream-ref upstream/main` pokazuje dalszy postęp upstreamu, a nowe wydanie weryfikuje się przez `gh release view <tag> -R open-mercato/cezar` i `git ls-remote --tags upstream`, bez zgadywania tagu. Nie zmieniamy historii oryginału ani nazw pakietów w pierwszym przyroście.
 
+## Backport funkcjonalny 2026-12-15
+
+Najnowsze zweryfikowane wydanie serwera nadal wynosi 0.20.0. Fork przejmuje z niego cztery poprawki: oszczędne monitorowanie PR, wybór i dziedziczenie konta w dispatchu, wyłączne tworzenie plików `init` oraz operacje launch-key na przypiętych deskryptorach. Źródłowe SHA zapisuje `functional_backports` w `fork/upstream.json`. Zachowujemy bazę 0.19.0 i cockpit dispatchu; nie przywracamy telemetrii, star-count ani automatycznych aktualizacji skilli. To selektywny backport, nie pełne wydanie 0.20.0. Spec: [functional upgrade and token optimizer](../specs/2026-12-15-functional-upgrade-token-optimizer.md).
+
 ## Klonowanie i raport
 
 ```bash

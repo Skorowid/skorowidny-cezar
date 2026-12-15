@@ -16,5 +16,18 @@
       "revert_commit": "90c72ca9",
       "reason": "Upstream v0.20.0 was merged then reverted; its content was not taken. Its commits remain ancestors, so a later plain merge silently skips those changes. Revert the revert or deliberately pick the range during the next integration."
     }
+  ],
+  "functional_backports": [
+    {
+      "source_release": "v0.20.0",
+      "recorded_on": "2026-12-15",
+      "commits": {
+        "02722e113b5aa6f130cbec2c751ac10d6552847e": "Descriptor-bound launch key I/O",
+        "aa35e8366477645114063b5ebb92999c1ac77c10": "Exclusive init example creation",
+        "8653bb5c28d9e12482cc42e1074fca94bf0ef732": "Dispatch account selection and inheritance",
+        "9cbdd8882b6be38936cb37e205d6fd26db2211fc": "Change-aware PR monitoring without idle model turns"
+      },
+      "excluded": "Full Manager/UI rewrite, telemetry, star count and skills auto-update. Baseline stays v0.19.0; this is not full v0.20.0 integration."
+    }
   ]
 }
