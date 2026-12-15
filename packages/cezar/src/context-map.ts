@@ -85,10 +85,12 @@ function references(source: string): Pick<ContextFile, 'exports' | 'imports'> {
       const name = tokens[j + 1]?.value === '*' ? tokens[j + 2] : tokens[j + 1];
       if (name && /^[A-Za-z_$][\w$]*$/.test(name.value)) exports.push({ name: name.value, line: name.line });
     } else if (next?.value === '{') {
-      for (j++; j < tokens.length && tokens[j]?.value !== '}'; j++) {
+      for (j++; j < tokens.length && tokens[j]?.value !== '}' && tokens[j]?.value !== 'export'; j++) {
         const name = tokens[j]!;
         if (/^[A-Za-z_$][\w$]*$/.test(name.value) && !['as', 'type'].includes(name.value) && tokens[j + 1]?.value !== 'as') exports.push({ name: name.value, line: name.line });
       }
+      // Consume each list once; malformed nested exports resume at the next declaration.
+      i = tokens[j]?.value === 'export' ? j - 1 : j;
     }
   }
   return { exports, imports };

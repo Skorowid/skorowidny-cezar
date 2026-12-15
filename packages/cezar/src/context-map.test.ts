@@ -105,6 +105,12 @@ describe('local context map', () => {
     expect(result.status).toBe('no-match');
     expect(result.scannedFiles).toBe(1);
   }, 3000);
+  it('does not rescan or duplicate malformed nested export lists', async () => {
+    await file('broken.ts', 'export{'.repeat(30000) + '\nexport const Found = 1;');
+    git('add', '.');
+    const result = await buildContextMap('broken', root);
+    expect(result.files[0]?.exports).toEqual([{ name: 'Found', line: 2 }]);
+  }, 3000);
   it('has stable ranking, literal queries, explicit misses and unavailable results', async () => {
     await file('b.ts', 'export const Match = 1;');
     await file('a.ts', 'export const Match = 1;');

@@ -39,3 +39,21 @@ Nie uruchamiano całej wielotysięcznej suity ani przeglądarkowej weryfikacji W
 
 Właściciel zlecił ponowne przygotowanie, review przez Claude i wdrożenie przez rodzica. Review ma sprawdzić dokładny kandydat i zachowanie wszystkich funkcji aktywnego release. Przy APPROVE rodzic pakuje ten sam commit, instaluje osobny lokalny release, wykonuje izolowany smoke (bez realnych agentów), przygotowuje przełączenie i rollback oraz sprawdza aktualny launcher przed przełączeniem. Istniejące dane i ustawienia pozostają. Restart usługi control-group może zakończyć sesję wdrażającą, dlatego przełączenie musi działać poza jej cgroup i samo sprawdzić health/wycofać nieudany start. Nie wykonujemy push ani merge do gałęzi bazowej.
 
+## Druga korekta po review Claude 1ae6b092
+
+Review `7a698b90` dało CHANGES: aktywny release zawierał również sparse checkout w `git-worktree.js`. Własne porównanie SHA256 tarballa z zainstalowanymi plikami potwierdziło dokładnie trzy zmodyfikowane pliki: git-worktree.js, pixel-studio/pixel-studio.js, workflows/run.js. SOURCE_SHA nie opisywało pierwszej łatki.
+
+Przeniesiono sparsePaths/completeSparseCheckout oraz wszystkie wywołania (nowa gałąź, reattach, zarejestrowany/przeniesiony/naprawiony worktree). Zachowano markery i pełny domyślny checkout. Dodano walidację markerów analogiczną do ścieżek z config. Żadne ustawienia rzeczywistych projektów nie były modyfikowane. Testy sparse przed zmianą: 9 FAIL, 1 PASS (domyślny pełny checkout); po zmianie 10/10 PASS.
+
+N1: pętla list eksportów również zużywa tokeny jednokrotnie, wznawiając od kolejnej deklaracji przy brakującym nawiasie. Test 30 000 powtórzeń export{ + końcowa deklaracja daje jeden eksport, przy 1 GiB limitu heap. N2 (lista Git >2 MiB zwraca unavailable) pozostaje udokumentowanym ograniczeniem; N3 z poprzedniego review bez zmian. Usunięto nadmiarową pustą linię na końcu audytu (N4).
+
+Weryfikacja nowej zmiany:
+- sparse + context + CLI: 32/32 PASS, /tmp/cez-sparse-green.log.
+- Konsumenci: git-worktree, git-remotes, git-diff-base, lifecycle, retention-rematerialize, worktrees API, branch naming i dispatch-engine: 19 plików, 307/307 PASS, /tmp/cez-sparse-consumers.log.
+- npm run typecheck i npm run build: PASS, check:pack 1319/186/4; /tmp/cez-sparse-typecheck.log, /tmp/cez-sparse-build.log.
+- Porównanie całego live dist JS z buildem: brak usuniętych plików. Różnice: contract/index, dispatch/prompts i task-cli, git-worktree, handoff, index, pixel-studio/pixel-studio (tylko komentarz), server/forge/github, server/launch-key, server/server, workflows/run. Pokrywają nową funkcjonalność i przeniesione patche; pozostałe pliki live identyczne.
+- git diff --check PASS.
+
+npm run test:package po drugiej korekcie: 34/34 PASS, /tmp/cez-sparse-package.log.
+
+Kolejny review musi potwierdzić nowy SHA przed wdrożeniem.

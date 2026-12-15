@@ -1,5 +1,11 @@
 # skorowidny-cezar changes
 
+## 2026-12-15 — Preserve release-only sparse worktrees
+
+The deployed `106b123e-mob23b` also contained an uncommitted `git-worktree.js` patch, omitted from SOURCE_SHA. It is now preserved in source and tested. Existing multi-valued local Git setting `cezar.worktreeSparsePath` selects repository-relative directories for new/reattached task worktrees; no setting keeps a full checkout. Cone mode includes root and ancestor files. Invalid paths are refused. `cezar-sparse-pending.json` in per-worktree Git metadata records incomplete sparse checkout; recovery completes it without silently falling back to full checkout. Completed worktrees and local edits are reused unchanged. No project configuration is changed by this update.
+
+Context lookup consumes export lists once, preventing quadratic memory growth on repeated unterminated `export{` sequences. The 2 MiB Git listing cap remains: very large repositories may return unavailable.
+
 ## 2026-12-15 — Reintegrated deployment candidate
 
 - Merge the deployed `106b123e` line to preserve Pixel Studio model3d, building3d, motion/palettes and Forma. Resolve documentation and test conflicts by retaining both sides.

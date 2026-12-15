@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync, type Dirent } from 'node:fs';
-import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { diskFloorRefusal } from './disk-space.ts';
 import { resolveTaskDiffBase } from './git-diff-base.ts';
@@ -296,6 +296,50 @@ function refuseBelowDiskFloor(worktreePath: string): void {
   if (refusal) throw new Error(refusal);
 }
 
+/** Preserve the deployed per-repository sparse checkout setting. No setting means full checkout. */
+function validateSparsePaths(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error('invalid worktree sparse path list');
+  for (const path of value) {
+    if (typeof path !== 'string' || !path || path.startsWith('-') || path.startsWith('/') || path.includes('\\') || /[\r\n*?\[\]:]/.test(path) || path.split('/').some(part => !part || part === '.' || part === '..')) {
+      throw new Error(`invalid worktree sparse path: ${JSON.stringify(path)}`);
+    }
+  }
+  return value as string[];
+}
+async function sparsePaths(repoRoot: string): Promise<string[]> {
+  const result = await git(repoRoot, ['config', '--local', '--get-all', 'cezar.worktreeSparsePath']);
+  if (!result.ok && !result.stdout && !result.stderr) return [];
+  if (!result.ok) throw new Error(`cannot read worktree sparse paths: ${result.stderr}`);
+  return validateSparsePaths(result.stdout.replace(/\n$/, '').split('\n'));
+}
+async function completeSparseCheckout(path: string, paths?: string[]): Promise<boolean> {
+  const location = await git(path, ['rev-parse', '--absolute-git-dir']);
+  if (!location.ok) throw new Error(`cannot locate worktree metadata: ${location.stderr}`);
+  const marker = join(location.stdout.trim(), 'cezar-sparse-pending.json');
+  if (paths) {
+    validateSparsePaths(paths);
+    await writeFile(marker, JSON.stringify(paths));
+  } else {
+    try { paths = validateSparsePaths(JSON.parse(await readFile(marker, 'utf8'))); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+  refuseBelowDiskFloor(path);
+  for (const args of [
+    ['sparse-checkout', 'init', '--cone'],
+    ['sparse-checkout', 'set', '--', ...paths],
+    // Git 2.30 leaves a --no-checkout worktree index empty after setting patterns.
+    ['read-tree', '-mu', 'HEAD'],
+  ]) {
+    const result = await git(path, args, { timeout: 120_000 });
+    if (!result.ok) throw new Error(`sparse worktree checkout failed: ${result.stderr || result.stdout}`);
+  }
+  await rm(marker);
+  return true;
+}
+
 /**
  * Establish the task worktree idempotently. Besides the fresh
  * `git worktree add -b` path, recover the two normal restart/deletion cases:
@@ -355,7 +399,7 @@ export async function createWorktreeWithOutcome(
         `managed worktree path is registered to ${atPath.branch ?? 'a detached HEAD'}, expected ${branchRef}`,
       );
     }
-    return {...worktreeInfo(atPath.path, branch, base), materialized: false};
+    return {...worktreeInfo(atPath.path, branch, base), materialized: await completeSparseCheckout(atPath.path)};
   }
 
   // If the directory survived but its administrative entry did not, let Git
@@ -371,7 +415,7 @@ export async function createWorktreeWithOutcome(
           `managed worktree path is registered to ${atPath.branch ?? 'a detached HEAD'}, expected ${branchRef}`,
         );
       }
-      return {...worktreeInfo(atPath.path, branch, base), materialized: false};
+      return {...worktreeInfo(atPath.path, branch, base), materialized: await completeSparseCheckout(atPath.path)};
     }
     const entries = await readdir(absolutePath).catch(() => ['unreadable']);
     if (entries.length > 0) {
@@ -379,6 +423,8 @@ export async function createWorktreeWithOutcome(
     }
   }
 
+  const paths = await sparsePaths(repoRoot);
+  const sparseArgs = paths.length ? ['--no-checkout'] : [];
   const branchExists = await git(repoRoot, ['show-ref', '--verify', '--quiet', branchRef]);
   if (branchExists.ok) {
     // The task branch may still be checked out after its directory was moved.
@@ -389,13 +435,14 @@ export async function createWorktreeWithOutcome(
       if (basename(byBranch.path) !== runId) {
         throw new Error(`task branch ${branch} is already checked out at ${byBranch.path}`);
       }
-      return {...worktreeInfo(byBranch.path, branch, base), materialized: false};
+      return {...worktreeInfo(byBranch.path, branch, base), materialized: await completeSparseCheckout(byBranch.path)};
     }
     refuseBelowDiskFloor(absolutePath);
-    const attach = await git(repoRoot, ['worktree', 'add', absolutePath, branch]);
+    const attach = await git(repoRoot, ['worktree', 'add', ...sparseArgs, absolutePath, branch]);
     if (!attach.ok) {
       throw new Error(`git worktree reattach failed: ${attach.stderr.trim() || attach.stdout.trim()}`);
     }
+    if (paths.length) await completeSparseCheckout(absolutePath, paths);
     return {...worktreeInfo(absolutePath, branch, base), materialized: true};
   }
 
@@ -404,10 +451,11 @@ export async function createWorktreeWithOutcome(
   // tracking keys to the repository-wide config when `base` is origin/<name>,
   // making concurrent task launches contend on the shared config.lock.
   refuseBelowDiskFloor(absolutePath);
-  const create = await git(repoRoot, ['worktree', 'add', '--no-track', '-b', branch, absolutePath, base]);
+  const create = await git(repoRoot, ['worktree', 'add', ...sparseArgs, '--no-track', '-b', branch, absolutePath, base]);
   if (!create.ok) {
     throw new Error(`git worktree add failed: ${create.stderr.trim() || create.stdout.trim()}`);
   }
+  if (paths.length) await completeSparseCheckout(absolutePath, paths);
   return {...worktreeInfo(absolutePath, branch, base), materialized: true};
 }
 
