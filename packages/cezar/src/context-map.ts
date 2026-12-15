@@ -25,16 +25,42 @@ export interface ContextMap {
 }
 interface Token { value: string; line: number; literal: boolean }
 
-// A deliberately small lexer: comments and string bodies cannot masquerade as exports.
-// Templates are opaque; regex literals and JSX are not fully parsed (see output caveat).
+// A forward-only lexer: no regex retries over malformed quoted input.
+// Templates are opaque; regex literals and JSX remain heuristic (see output caveat).
 function references(source: string): Pick<ContextFile, 'exports' | 'imports'> {
   const tokens: Token[] = [];
-  const lexer = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|[A-Za-z_$][\w$]*|\s+|./g;
   let line = 1;
-  for (const match of source.matchAll(lexer)) {
-    const value = match[0];
-    if (!/^\s|^\/\/|^\/\*/.test(value)) tokens.push({ value, line, literal: /^["']/.test(value) });
-    line += value.split('\n').length - 1;
+  let i = 0;
+  const advance = () => { if (source[i] === '\n') line++; i++; };
+  while (i < source.length) {
+    const start = i;
+    const startLine = line;
+    const ch = source[i]!;
+    if (/\s/.test(ch)) { advance(); continue; }
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < source.length && source[i] !== '\n') advance();
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      advance(); advance();
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) advance();
+      if (i < source.length) { advance(); advance(); }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      advance();
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === '\\') { advance(); if (i < source.length) advance(); }
+        else if (source[i] === ch) { advance(); closed = true; break; }
+        else advance();
+      }
+      tokens.push({ value: source.slice(start, i), line: startLine, literal: closed && ch !== '`' });
+      continue;
+    }
+    advance();
+    if (/[A-Za-z_$]/.test(ch)) while (i < source.length && /[\w$]/.test(source[i]!)) advance();
+    tokens.push({ value: source.slice(start, i), line: startLine, literal: false });
   }
   const exports: ContextReference[] = [];
   const imports: ContextReference[] = [];
@@ -51,6 +77,8 @@ function references(source: string): Pick<ContextFile, 'exports' | 'imports'> {
     if (token.value !== 'export') continue;
     let j = i + 1;
     while (['declare', 'async', 'abstract'].includes(tokens[j]?.value ?? '')) j++;
+    if (tokens[j]?.value === 'type' && tokens[j + 1]?.value === '{') j++;
+    if (tokens[j]?.value === 'const' && tokens[j + 1]?.value === 'enum') j++;
     const next = tokens[j];
     if (next?.value === 'default') exports.push({ name: 'default', line: token.line });
     else if (['function', 'class', 'interface', 'type', 'enum', 'namespace', 'const', 'let', 'var'].includes(next?.value ?? '')) {
@@ -69,7 +97,7 @@ function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
-async function readSource(root: string, path: string, remaining: number): Promise<Buffer | null> {
+async function readSource(root: string, path: string, remaining: number): Promise<Buffer | 'budget-limited' | null> {
   const absolute = resolve(root, path);
   if (!inside(root, absolute)) return null;
   // Check every component, including directories replaced by symlinks in a tracked tree.
@@ -82,7 +110,8 @@ async function readSource(root: string, path: string, remaining: number): Promis
   const file = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > CONTEXT_LIMITS.fileBytes || stat.size > remaining) return null;
+    if (!stat.isFile() || stat.size > CONTEXT_LIMITS.fileBytes) return null;
+    if (stat.size > remaining) return 'budget-limited';
     // On Linux bind confinement to the descriptor as well, closing ancestor replacement races.
     if (process.platform === 'linux' && !inside(root, await realpath(`/proc/self/fd/${file.fd}`))) return null;
     const buffer = Buffer.alloc(Math.min(CONTEXT_LIMITS.fileBytes, remaining) + 1);
@@ -92,7 +121,8 @@ async function readSource(root: string, path: string, remaining: number): Promis
       if (!read.bytesRead) break;
       length += read.bytesRead;
     }
-    if (length > CONTEXT_LIMITS.fileBytes || length > remaining) return null;
+    if (length > remaining) return 'budget-limited';
+    if (length > CONTEXT_LIMITS.fileBytes) return null;
     return buffer.subarray(0, length);
   } finally { await file.close(); }
 }
@@ -123,6 +153,7 @@ export async function buildContextMap(query: string, cwd = process.cwd()): Promi
     if (result.scannedBytes >= CONTEXT_LIMITS.totalBytes) { result.scanLimited = true; break; }
     try {
       const buffer = await readSource(root, path, CONTEXT_LIMITS.totalBytes - result.scannedBytes);
+      if (buffer === 'budget-limited') { result.scanLimited = true; result.skippedFiles++; continue; }
       if (!buffer) { result.skippedFiles++; continue; }
       result.scannedBytes += buffer.length;
       const source = new TextDecoder('utf-8', { fatal: true }).decode(buffer);

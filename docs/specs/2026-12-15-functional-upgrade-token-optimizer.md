@@ -25,3 +25,6 @@ Only supported source extensions, regular files inside the repository, bounded f
 - New command is reachable through shipped CLI; instructions show how to use it without requiring it.
 - No removed telemetry endpoints, clients or auto-updaters return.
 - Audit includes fixed SHA, actual checks, bounded-context measurement and limitations. No claim of production deployment or measured billing savings.
+
+## Re-review and deployment (owner request 2026-12-15)
+Preserve the deployed 106b123e Pixel Studio/Forma features and the isPixelLauncher patch when merging this task. A file omitted because it exceeds the remaining total-byte budget must set scanLimited=true even when bytes read are below 8 MiB. Add a regression test with a non-divisible budget and preserve later small-file scanning. Replace backtracking tokenization with a single forward scan; document remaining lexical ambiguities. Verify Pixel Studio consumers and upgrade/context tests, typecheck, build and package. Claude reviews the exact committed candidate; the parent deploys only after APPROVE, preserving settings/data and recording rollback and health checks.

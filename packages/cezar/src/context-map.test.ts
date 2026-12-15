@@ -82,6 +82,29 @@ describe('local context map', () => {
     const oversized = await buildContextMap('oversized', root);
     expect(oversized.scannedFiles).toBe(0);
   });
+  it('reports a partial byte-budget skip and still scans later small files', async () => {
+    for (let i = 0; i < 33; i++) await file(`a${String(i).padStart(2, '0')}.ts`, '//'+ ' '.repeat(250 * 1024 - 2));
+    await file('z.ts', 'export const Target = 1;');
+    git('add', '.');
+    const result = await buildContextMap('Target', root);
+    expect(result.scannedBytes).toBeLessThan(CONTEXT_LIMITS.totalBytes);
+    expect(result.skippedFiles).toBe(1);
+    expect(result.scanLimited).toBe(true);
+    expect(result.files[0]?.path).toBe('z.ts');
+  });
+  it('handles type export lists and const enums', async () => {
+    await file('types.ts', 'type X = string;\nexport type { X };\nexport const enum Color { Red }');
+    git('add', '.');
+    const result = await buildContextMap('types', root);
+    expect(result.files[0]?.exports).toEqual([{ name: 'X', line: 2 }, { name: 'Color', line: 3 }]);
+  });
+  it('bounds scanning of malformed escaped quotes without inventing exports', async () => {
+    await file('malformed.ts', '\\"'.repeat(100000) + 'export const Ghost = 1;');
+    git('add', '.');
+    const result = await buildContextMap('Ghost', root);
+    expect(result.status).toBe('no-match');
+    expect(result.scannedFiles).toBe(1);
+  }, 3000);
   it('has stable ranking, literal queries, explicit misses and unavailable results', async () => {
     await file('b.ts', 'export const Match = 1;');
     await file('a.ts', 'export const Match = 1;');

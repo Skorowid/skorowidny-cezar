@@ -1,11 +1,95 @@
 # skorowidny-cezar changes
 
+## 2026-12-15 — Reintegrated deployment candidate
+
+- Merge the deployed `106b123e` line to preserve Pixel Studio model3d, building3d, motion/palettes and Forma. Resolve documentation and test conflicts by retaining both sides.
+- Preserve the deployed `106b123e-mob23b` standalone MCP recognition patch in source with a regression test; its earlier `714f71cc` commit documented it but did not contain the source implementation.
+- Correct partial context byte-budget reporting; keep scanning smaller later files. Use a forward-only lexer for malformed quotes and recognize type export lists/const enums. Document JSX/regex ambiguity honestly.
+- Deployment requires a fresh Claude review of the exact candidate and successful package/smoke checks. No external telemetry is restored.
+
 ## 2026-12-15 — Functional 0.20 backports and local token optimization
 
 - Retain the 0.19 baseline and dispatch cockpit; selectively integrate v0.20 PR monitoring, dispatch accounts, exclusive `init` writes and descriptor-bound launch-key I/O. Source commits are recorded in `fork/upstream.json`. No telemetry, star-count or skills auto-update was restored.
 - An unchanged monitored PR spends a bounded check without invoking a model. Changes, probe failures and periodic fallback still wake the task; existing pause and child-supervision behavior is preserved.
 - `cezar context "query" --max-chars 4000` provides bounded local TS/JS navigation (tracked files, exported names, imports, direct importers and lines). Common task instructions advertise the command. No uploads, new dependencies or silent removal of conversation context. This is a lexical helper, not a full semantic graph or a measured billing-savings claim.
 - [Usage and limitations](context-optimizer.md), [specification](../specs/2026-12-15-functional-upgrade-token-optimizer.md), [verification audit](../audits/2026-12-15-upgrade-token-optimizer.md).
+
+## 2026-12-01 — Pixel Studio building3d: Codex review fixes (PS-13 #1-#4)
+
+- #1: building writes never follow a symlink: `writableBuildingDir` refuses a symlinked `assets`, `assets/buildings`,
+  `<name>` and written children (`paint/`, `painted/`, step dirs, `building.json`, upload dir) and checks the real path
+  is `<real project>/assets/buildings/<name>`; the file route serves only that real directory.
+- #2: paint jobs run one at a time: a background queue starts the next `edit` job only after the previous worker
+  exited (`startJobTracked`), stops one after 20 min, and holds the project's building slot until the last ends.
+- #3: the reference is painted only inside the export's production paint mask `<id>.paint-mask.png` (PixelForge
+  PS-13 `7da2eec`), never a mask rebuilt from guide colours; tested with a facade containing a guide colour.
+- #4: export forwards PS-19 `--paint-mask` (the mask the reference was painted in, or `paintMask`) and `--faces-mask`
+  (`facesMask`); MCP `building_export` gains `paint_mask_path` / `faces_mask_path`.
+
+## 2026-12-01 — Pixel Studio: "Budynek 3D -> sciany" (PS-13, D-250, technology C)
+
+- New Generate tool and API (`/pixel-studio/buildings/{specs,guide,faces,export,paint}`, `buildings/:building[/file]`):
+  PixelForge PS-10 `building-guide` and PS-12 `building-faces` / `building-export` (brinkrunners.building3d/0.1) on one
+  work directory `assets/buildings/<name>/`, local machine only, one run per project, every call through `execTree`.
+- Faces are painted by ordinary Codex `edit` jobs per ≤ 256 px tile (style `brinkrunners-city-v0` by default); the next
+  export composes the finished tiles and passes them to PixelForge (`--faces`, `--reference`).
+- QA badges (roof visible, seams, texel density, contract §4.3, provenance) and a three.js preview of the export.
+- MCP tools `building_guide`, `building_faces`, `building_export` are added to PixelForge's own MCP server (pixel-studio
+  branch `feat/ps-13-mcp-building`), which the private `pixelforge` entry already starts.
+- Contract: `pixelBuilding*` schemas in `packages/contract/src/pixel-studio.ts`; BACKWARD_COMPATIBILITY.md lists the routes.
+
+## 2026-12-01 — Pixel Studio: Codex re-review B1/B2 (late orphans, late success)
+
+- Every PixelForge run gets `CEZ_PIXEL_TREE=<uuid>` in its environment; `treePids` finds descendants of the run and every
+  process carrying that marker, so a process started after the first scan that leaves the group and is orphaned is still
+  found. `stopProcessTree` keeps every PID it has seen, re-sends SIGTERM to newcomers on each 50 ms rescan, then SIGKILLs
+  on every rescan until nothing is left (re-review B1).
+- `startJob` ignores worker output once the timeout has fired: a job id printed while the worker is being stopped no
+  longer turns the 409 into a success; the anchors temp dir goes only after the stop finished (re-review B2).
+- Tests: orphaned late grandchild (new session, ignores SIGTERM, parent exits at once) is dead after the 409; late
+  job-id line still gives 409. Mutation check: without the marker the orphan test fails, without the guard the late
+  success test fails.
+- Verification: `npm run typecheck` PASS; `vitest run src/pixel-studio` 49 passed with `PIXELFORGE_TEST_PKG` = PixelArt
+  `main` `216ab9d01` `tools/pixelforge` (adds model3d character-chunky template and occlusion QA on top of `e4bbfce87`).
+
+## 2026-12-01 — Pixel Studio: timeouts stop the whole PixelForge process tree (Codex review B1)
+
+- `startJob` spawns the worker in its own process group; on the create timeout `stopProcessTree` sends SIGTERM to the
+  group and to every descendant found in `/proc` (also ones in another session, like Chromium), waits 5 s, then SIGKILL,
+  and only then answers 409. The message says whether the tree was confirmed stopped.
+- The other PixelForge calls (`process`/`collect`, export, `styles list`, `model3d templates`, `model3d fit`) use
+  `execTree`, the same group + tree stop on timeout, with execFile-like `stdout`/`stderr` on errors. Only `git` still uses
+  execFile.
+- Tests (`pixel-studio-model3d.test.ts`): a worker that ignores SIGTERM and starts a grandchild plus a `setsid` grandchild;
+  after the 409 / execTree timeout none of the three PIDs is alive; anchors temp files are gone.
+- Verification: `npm run typecheck` PASS; `vitest run src/pixel-studio` 47 passed with `PIXELFORGE_TEST_PKG` = a clean
+  `git archive` of PixelArt `main` `e4bbfce87` `tools/pixelforge` (model3d + style profiles; this is the PixelForge
+  version to install against; `8f6667f9f` below was the pre-merge candidate with the same PixelForge files for model3d).
+
+## 2026-12-01 — Pixel Studio: Style + "Model 3D -> klatki", review fixes N1–N5 (D-206)
+
+Branch `feat/pixel-studio-model3d` (Style select `68709e5a`, model3d tool `0e66b680`, these fixes on top). Review:
+`docs/skorowidny-cezar/pixel-studio-install-review.md` (branch `review/pixel-studio-install`); feature: [pixel-studio.md](pixel-studio.md).
+
+- N1: the model3d anchors file (absolute paths of this machine) is written to a temp `cez-pixel-anchors-*` dir, not
+  `assets/pixel-uploads/`; PixelForge copies it into the job's `inputs/` before printing the job id, and the temp dir is
+  removed when `POST jobs` returns.
+- N2: when PixelForge does not create the job in time (300 s model3d, 30 s otherwise) the worker is stopped and the 409
+  asks to refresh the Library, so no job appears after the error.
+- N3: a failed `styles list` / `model3d templates` is cached for 15 s like a listing: no new Python per refresh.
+- N4: one `model3d/fit` at a time per project; a second gets 409 until the first ends.
+- Tests (`pixel-studio-model3d.test.ts`, `pixel-studio-api.test.ts`): new N1–N4 cases fail on `0e66b680` and pass here.
+
+### Verification (2026-12-01, fresh `npm ci` in the task worktree, Node 24, WSL)
+
+| Gate | Result |
+|---|---|
+| `npm run typecheck` (contract, client, server, web with `three`, release) | PASS |
+| `npm test` (full, `--maxWorkers=8`) | 876/906 files, 14225 passed, 70 failed, 27 skipped (406 s). The 26 files unrelated to Pixel Studio rerun alone (`--maxWorkers=4`): 22 PASS, 6 failures left in `git`, `git-changes`, `checkout`, `open-in-app` — machine git config (`insteadOf git@github.com:`, `/usr/bin/gh` helper) and WSL path; files not touched by this branch. The 1 Pixel Studio failure (API test still expecting `pixel-uploads`) fixed; Pixel Studio suites 48 passed / 7 skipped |
+| `npm run test:unit` | PASS — 50 |
+| `npm run build` incl. `check:pack` | PASS — 1304 files, 186 under `web/dist` (`three` in its own lazy chunk) |
+| `npm run test:package` | PASS — 34 |
+| Real PixelForge (`PIXELFORGE_TEST_PKG` = PixelArt `origin/pc/line-candidate` `8f6667f9f` `tools/pixelforge`, `.venv`, renderer3d `node_modules` linked; `renderer_ready()` → `None`) | PASS — 8 files, 103 passed, 0 skipped (Pixel Studio server + web suites) |
 
 ## 2026-11-27 — Runner tests used the real CLIs; a restart could resume a task twice
 

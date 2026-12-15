@@ -86,7 +86,11 @@ import {
   getMeshyStatus,
   getPixelGpuQueue,
   getPixelJobs,
+  getPixelModelTemplates,
+  getPixelBuilding,
+  getPixelBuildingSpecs,
   getPixelStudioStatus,
+  getPixelStyles,
   getSelfUpdate,
   getSelfUpdateDevelopment,
   refreshSelfUpdate,
@@ -181,6 +185,10 @@ export const queryKeys = {
   pixelStudio: {
     jobs: () => [queryScope(), 'pixel-studio', 'jobs'] as const,
     gpuQueue: () => [queryScope(), 'pixel-studio', 'gpu-queue'] as const,
+    styles: () => [queryScope(), 'pixel-studio', 'styles'] as const,
+    modelTemplates: () => [queryScope(), 'pixel-studio', 'model3d', 'templates'] as const,
+    buildingSpecs: () => [queryScope(), 'pixel-studio', 'buildings', 'specs'] as const,
+    building: (name: string) => [queryScope(), 'pixel-studio', 'buildings', 'one', name] as const,
   },
   secrets: {
     allFor: (projectId: string) => ['secrets', projectId] as const,
@@ -2760,6 +2768,40 @@ export function usePixelJobs() {
     retry: false,
     refetchInterval: (query) =>
       query.state.data?.jobs.some((j) => j.status === 'queued' || j.status === 'generating' || j.status === 'processing') ? 5_000 : false,
+  })
+}
+
+/** PixelForge style profiles (`jobcli styles list` on the server). */
+export function usePixelStyles() {
+  return useQuery({ queryKey: queryKeys.pixelStudio.styles(), queryFn: ({ signal }) => getPixelStyles({ signal }), retry: false, staleTime: 60_000 })
+}
+
+/** model3d templates for the "Model 3D -> klatki" form (`jobcli model3d templates` on the server). */
+export function usePixelModelTemplates() {
+  return useQuery({ queryKey: queryKeys.pixelStudio.modelTemplates(), queryFn: ({ signal }) => getPixelModelTemplates({ signal }), retry: false, staleTime: 60_000 })
+}
+
+/** Bundled building massing specs for "Budynek 3D -> sciany". */
+export function usePixelBuildingSpecs() {
+  return useQuery({ queryKey: queryKeys.pixelStudio.buildingSpecs(), queryFn: ({ signal }) => getPixelBuildingSpecs({ signal }), retry: false, staleTime: 60_000 })
+}
+
+/** One building work directory; polls while its paint jobs are still running. A 404 (not run yet) reads as null. */
+export function usePixelBuilding(name: string) {
+  return useQuery({
+    queryKey: queryKeys.pixelStudio.building(name),
+    queryFn: async ({ signal }) => {
+      try {
+        return await getPixelBuilding(name, { signal })
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null
+        throw err
+      }
+    },
+    enabled: name.length > 0,
+    retry: false,
+    refetchInterval: (query) =>
+      [query.state.data?.paint.faces, query.state.data?.paint.reference].some((p) => p?.tiles.some((t) => t.status !== 'done' && t.status !== 'failed' && t.status !== 'cancelled')) ? 5_000 : false,
   })
 }
 

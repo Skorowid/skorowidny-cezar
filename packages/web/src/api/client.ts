@@ -4,11 +4,23 @@ import type { MeshyStatus, SetMeshyProjectInput } from '@open-mercato/cezar-api-
 import type {
   CreatePixelJobInput,
   CreatePixelJobResult,
+  PixelBuilding,
+  PixelBuildingExportInput,
+  PixelBuildingFacesInput,
+  PixelBuildingGuideInput,
+  PixelBuildingList,
+  PixelBuildingPaintInput,
+  PixelBuildingSpecList,
+  PixelBuildingStepResult,
   PixelGpuQueue,
   PixelGpuSyncResult,
   PixelJob,
   PixelJobList,
+  PixelModelFitInput,
+  PixelModelFitResult,
+  PixelModelTemplateList,
   PixelStudioStatus,
+  PixelStyleList,
   PixelUploadResult,
   SetPixelStudioHomeInput,
   SetPixelStudioProjectInput,
@@ -3275,9 +3287,72 @@ export async function syncPixelGpuQueue(): Promise<PixelGpuSyncResult> {
   )
 }
 
+/** model3d templates (`jobcli model3d templates`): ids, kinds, anchor names, poses; empty + errors when unavailable. */
+export async function getPixelModelTemplates(opts?: ReadOptions): Promise<PixelModelTemplateList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].model3d.templates.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/model3d/templates')
+}
+
+/** Fit a model3d template to the heroes (no job): `fit.json` + `mesh.json` for the 3D preview. */
+export async function fitPixelModel(input: PixelModelFitInput): Promise<PixelModelFitResult> {
+  return unwrap(
+    await cez.api.v1.p[':projectId']['pixel-studio'].model3d.fit.$post({ param: { projectId: queryScope() }, json: input }),
+    '/pixel-studio/model3d/fit',
+  )
+}
+
+/** PixelForge style profiles for the Generate form's Style select (empty list + errors when unavailable). */
+export async function getPixelStyles(opts?: ReadOptions): Promise<PixelStyleList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].styles.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/styles')
+}
+
+/** Same-origin URL of a style reference PNG (only names the styles listing returned are served). */
+export function pixelStyleReferenceUrl(styleId: string, name: string): string {
+  return apiPath(`/pixel-studio/styles/${encodeURIComponent(styleId)}/references/${encodeURIComponent(name)}`)
+}
+
 /** Same-origin URL of a job file (PNG, JSON, .aseprite) — for <img>, fetch and downloads. */
 export function pixelJobFileUrl(jobId: string, path: string): string {
   return apiPath(`/pixel-studio/jobs/${encodeURIComponent(jobId)}/file?path=${encodeURIComponent(path)}`)
+}
+
+// building3d (PS-13, D-250): "Budynek 3D -> sciany" — PixelForge building-guide / faces / export + paint jobs.
+
+/** Bundled massing specs of the PixelForge install (empty + errors when unavailable). */
+export async function getPixelBuildingSpecs(opts?: ReadOptions): Promise<PixelBuildingSpecList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.specs.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/buildings/specs')
+}
+
+export async function getPixelBuildings(opts?: ReadOptions): Promise<PixelBuildingList> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.$get({ param: { projectId: queryScope() } }, init(opts)), '/pixel-studio/buildings')
+}
+
+export async function getPixelBuilding(building: string, opts?: ReadOptions): Promise<PixelBuilding> {
+  return unwrap(
+    await cez.api.v1.p[':projectId']['pixel-studio'].buildings[':building'].$get({ param: { projectId: queryScope(), building } }, init(opts)),
+    `/pixel-studio/buildings/${encodeURIComponent(building)}`,
+  )
+}
+
+export async function runPixelBuildingGuide(input: PixelBuildingGuideInput): Promise<PixelBuildingStepResult> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.guide.$post({ param: { projectId: queryScope() }, json: input }), '/pixel-studio/buildings/guide')
+}
+
+export async function runPixelBuildingFaces(input: PixelBuildingFacesInput): Promise<PixelBuildingStepResult> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.faces.$post({ param: { projectId: queryScope() }, json: input }), '/pixel-studio/buildings/faces')
+}
+
+export async function runPixelBuildingExport(input: PixelBuildingExportInput): Promise<PixelBuildingStepResult> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.export.$post({ param: { projectId: queryScope() }, json: input }), '/pixel-studio/buildings/export')
+}
+
+/** One Codex edit job per face tile (style profile, default brinkrunners-city-v0); the jobs appear in the Library. */
+export async function paintPixelBuilding(input: PixelBuildingPaintInput): Promise<PixelBuilding> {
+  return unwrap(await cez.api.v1.p[':projectId']['pixel-studio'].buildings.paint.$post({ param: { projectId: queryScope() }, json: input }), '/pixel-studio/buildings/paint')
+}
+
+/** Same-origin URL of a building file (PNG or JSON inside `assets/buildings/<building>/`). */
+export function pixelBuildingFileUrl(building: string, path: string): string {
+  return apiPath(`/pixel-studio/buildings/${encodeURIComponent(building)}/file?path=${encodeURIComponent(path)}`)
 }
 
 /** Upload a sketch, concept, style reference, mask or image to edit; answers its upload name. */

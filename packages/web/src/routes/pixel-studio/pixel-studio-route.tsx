@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { DownloadIcon, GridIcon, PauseIcon, PlayIcon, RefreshCwIcon, SparklesIcon, UploadCloudIcon } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 
-import { collectPixelJob, createPixelJob, exportPixelJob, pixelJobFileUrl, reprocessPixelJob, syncPixelGpuQueue, uploadPixelImage } from '@/api/client'
-import { queryKeys, usePixelGpuQueue, usePixelJobs } from '@/api/queries'
-import type { CreatePixelJobInput, PixelJob } from '@open-mercato/cezar-api-client'
+import { collectPixelJob, createPixelJob, exportPixelJob, pixelJobFileUrl, pixelStyleReferenceUrl, reprocessPixelJob, syncPixelGpuQueue, uploadPixelImage } from '@/api/client'
+import { queryKeys, usePixelGpuQueue, usePixelJobs, usePixelStyles } from '@/api/queries'
+import type { CreatePixelJobInput, PixelJob, PixelStyle } from '@open-mercato/cezar-api-client'
 import { CenteredState } from '@/components/centered-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -14,18 +14,34 @@ import { toast } from '@/components/ui/toaster'
 import { cn } from '@/lib/utils'
 
 import {
-  PALETTES,
+  ANIMATE_FEEDBACK_DEFAULTS,
+  GEN_TOOL_LABEL,
+  PALETTE_FILE_ACCEPT,
   TOOL_LABEL,
+  animateFeedbackPayload,
   editSourceOptions,
   frameAt,
   isBusy,
+  jobStyle,
+  keepsPaletteWithoutStyle,
+  paletteLabel,
+  paletteOptions,
   parseItems,
   parseSheet,
   qaSummary,
   referenceOptions,
+  styleFormDefaults,
+  styleReferences,
+  styledPayload,
   tagSequence,
+  type AnimateFeedback,
+  type GenTool,
   type Sheet,
+  type StyleFormDefaults,
 } from './pixel-studio-model'
+import { Building3dForm } from './pixel-studio-building3d-form'
+import { FormaForm } from './pixel-studio-forma-form'
+import { Model3dForm, Model3dJobPanel } from './pixel-studio-model3d-form'
 
 /**
  * `/pixel-studio` (fork; docs/skorowidny-cezar/pixel-studio.md) — the project's PixelForge library:
@@ -123,6 +139,7 @@ function Library({ jobs, problems, selected, onSelect }: { jobs: PixelJob[]; pro
                   )}
                 </div>
                 <span className="truncate text-xs font-medium">{TOOL_LABEL[job.tool]}</span>
+                {jobStyle(job) && <span data-slot="pixel-job-style" className="truncate text-xs text-soft-foreground">style: {jobStyle(job)?.id}</span>}
                 <Badge variant="outline" className={cn('w-fit', statusTone(job))}>
                   {job.status}
                   {job.backend === 'gpu' ? ' · GPU' : ''}
@@ -170,12 +187,14 @@ export function JobViewer({ job }: { job: PixelJob }) {
         <span className="truncate text-xs text-soft-foreground">{job.id}</span>
       </div>
       {typeof job.params.description === 'string' && <p className="text-ui text-muted-foreground">{job.params.description}</p>}
+      <JobStyleLine job={job} />
       {job.error && <p role="alert" className="text-ui text-destructive">{job.error}</p>}
-      {isBusy(job) && <p className="text-ui text-soft-foreground">Working… Codex draws in 1–3 minutes per step; this page refreshes by itself.</p>}
+      {isBusy(job) && <p className="text-ui text-soft-foreground">{job.tool === 'forma' ? 'Forma tworzy model…' : 'Working… Codex draws in 1–3 minutes per step; this page refreshes by itself.'}</p>}
 
       {job.status === 'done' && sheet.data && job.outputs.sheet && (job.tool === 'character8' || job.tool === 'animate') && (
         <SpritePlayer sheet={sheet.data} src={pixelJobFileUrl(job.id, job.outputs.sheet)} />
       )}
+      {job.tool === 'model3d' && <Model3dJobPanel job={job} />}
       {job.status === 'done' && job.tool !== 'character8' && job.tool !== 'animate' && sheetPath && (
         <div className="overflow-auto rounded-sm" style={{ background: CHECKER }}>
           <img src={pixelJobFileUrl(job.id, sheetPath)} alt={`${TOOL_LABEL[job.tool]} preview`} style={{ imageRendering: 'pixelated' }} />
@@ -194,7 +213,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
       )}
 
       <div className="flex flex-wrap gap-2">
-        {(['aseprite', 'sheet', 'json', 'palette'] as const).map((k) =>
+        {(['aseprite', 'sheet', 'json', 'palette', 'model', 'source', 'preview'] as const).map((k) =>
           job.outputs[k] ? (
             <Button key={k} asChild variant="outline" size="xs">
               <a href={pixelJobFileUrl(job.id, job.outputs[k] ?? '')} download>
@@ -204,7 +223,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
             </Button>
           ) : null,
         )}
-        {(job.status === 'done' || job.status === 'generated') && (
+        {job.tool !== 'forma' && (job.status === 'done' || job.status === 'generated') && (
           <Button variant="outline" size="xs" disabled={reprocess.isPending} onClick={() => reprocess.mutate()}>
             <RefreshCwIcon aria-hidden="true" /> Re-process
           </Button>
@@ -220,7 +239,7 @@ export function JobViewer({ job }: { job: PixelJob }) {
           </Button>
         )}
       </div>
-      {job.status === 'done' && <div className="flex flex-wrap items-center gap-2">
+      {job.status === 'done' && job.tool !== 'forma' && <div className="flex flex-wrap items-center gap-2">
         <label className={FIELD}>Export format
           <select aria-label="Export format" className={SELECT} value={format} onChange={(e) => setFormat(e.target.value as typeof format)}>
             <option value="web">Web</option>
@@ -233,6 +252,22 @@ export function JobViewer({ job }: { job: PixelJob }) {
       </div>}
       {showRaw && job.raw.map((r) => <img key={r} src={pixelJobFileUrl(job.id, r)} alt={r} className="max-w-full rounded-sm" />)}
     </section>
+  )
+}
+
+function JobStyleLine({ job }: { job: PixelJob }) {
+  const style = jobStyle(job)
+  if (!style) return null
+  return (
+    <p data-slot="pixel-job-style" className="flex flex-wrap items-center gap-2 text-xs">
+      <span className="text-muted-foreground">style</span>
+      <span className="font-medium">{style.id}</span>
+      {style.ok !== undefined && (
+        <Badge variant="outline" className={style.ok ? 'border-primary text-primary' : 'border-warning text-warning'}>
+          {style.ok ? 'style QA ok' : `style QA failed: ${style.failed.join(', ') || 'unknown'}`}
+        </Badge>
+      )}
+    </p>
   )
 }
 
@@ -318,8 +353,91 @@ function SpritePlayer({ sheet, src }: { sheet: Sheet; src: string }) {
 const FIELD = 'flex flex-col gap-1 text-ui'
 const SELECT = 'h-9 rounded-md border border-border bg-background px-2 text-ui outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
 
-type GenTool = PixelJob['tool']
-type Palette = (typeof PALETTES)[number]
+type ImageKind = 'scene' | 'map' | 'object'
+
+/**
+ * The project "Style" select: PixelForge style profiles (`jobcli styles list`). "None" keeps today's
+ * behaviour (no `style` key); a style pre-fills the form from its per-tool defaults and shows the
+ * reference images PixelForge will attach.
+ */
+function StyleSelect({ styles, value, onChange }: { styles: ReturnType<typeof usePixelStyles>; value: string; onChange: (id: string) => void }) {
+  const list = styles.data?.styles ?? []
+  const problem = styles.isError ? 'styles could not be loaded' : list.length === 0 ? styles.data?.errors[0]?.error : undefined
+  return (
+    <label className={FIELD}>
+      Style
+      <select aria-label="Style" data-slot="pixel-style" className={SELECT} value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">None (today's behaviour)</option>
+        {list.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        {value && !list.some((s) => s.id === value) && <option value={value}>{value}</option>}
+      </select>
+      {problem && <span className="text-xs text-soft-foreground">{styles.isPending ? 'Loading styles…' : problem}</span>}
+    </label>
+  )
+}
+
+function StyleReferences({ style, tool, kind }: { style: PixelStyle | undefined; tool: GenTool; kind?: ImageKind }) {
+  if (!style) return null
+  const refs = styleReferences(style, tool, kind)
+  return (
+    <div data-slot="pixel-style-references" className="flex flex-col gap-1 text-xs">
+      <span className="text-muted-foreground">
+        {style.name}
+        {style.camera?.name ? ` · camera ${style.camera.name}` : ''}
+        {refs.length === 0 ? ' · no reference images for this tool' : ' · references PixelForge attaches:'}
+      </span>
+      {refs.length > 0 && (
+        <ul className="flex flex-wrap gap-2">
+          {refs.map((r) => (
+            <li key={r.name}>
+              <figure className="flex w-28 flex-col gap-0.5">
+                <img src={pixelStyleReferenceUrl(style.id, r.name)} alt={r.description ?? r.name} title={r.description} className="h-20 w-28 rounded-sm object-contain" style={{ imageRendering: 'pixelated', background: CHECKER }} />
+                <figcaption className="truncate">{r.name} · {r.role}</figcaption>
+              </figure>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/** Re-applies the style's defaults whenever the style, the tool or the image kind changes. */
+function useStyleDefaults(style: PixelStyle | undefined, tool: GenTool, kind: ImageKind | undefined, apply: (d: StyleFormDefaults) => void) {
+  const applyRef = useRef(apply)
+  applyRef.current = apply
+  useEffect(() => {
+    if (style) applyRef.current(styleFormDefaults(style, tool, kind))
+  }, [style, tool, kind])
+}
+
+/** Which style-settable fields the user changed since the last style pre-fill. */
+function useEdited() {
+  const [edited, setEdited] = useState<ReadonlySet<string>>(() => new Set())
+  const mark = useCallback((key: string) => setEdited((prev) => (prev.has(key) ? prev : new Set(prev).add(key))), [])
+  const reset = useCallback(() => setEdited(new Set()), [])
+  return { edited, mark, reset }
+}
+
+/** A setter for user input: also marks the field as changed. */
+const userSet = <T,>(set: (v: T) => void, mark: (key: string) => void, key: string) => (v: T) => {
+  set(v)
+  mark(key)
+}
+
+/** Style numbers outside the form's range stay the style's: shown read-only, not sent unless changed. */
+type StyleOnly = Partial<Record<'colors' | 'width' | 'height', number>>
+const inRange = (v: number, min: number, max: number) => v >= min && v <= max
+const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
+
+function StyleValue({ label, value, onChange }: { label: string; value: number; onChange: () => void }) {
+  return (
+    <span className="flex items-center gap-1">
+      <Input aria-label={label} readOnly value={`${value} (style)`} />
+      <Button type="button" variant="ghost" size="xs" aria-label={`Change ${label.toLowerCase()}`} onClick={onChange}>Change</Button>
+    </span>
+  )
+}
 
 /** A file input that uploads at once and keeps the returned upload name. */
 function UploadField({ label, value, onChange, accept = 'image/png,image/jpeg,image/webp' }: { label: string; value: string | null; onChange: (name: string | null) => void; accept?: string }) {
@@ -347,47 +465,126 @@ function UploadField({ label, value, onChange, accept = 'image/png,image/jpeg,im
   )
 }
 
+/**
+ * Palette: "from the image" (or the style's project palette, e.g. Brinkrunners up to 128 colours, D-211), a
+ * Lospec preset, or an uploaded GIMP `.gpl` / Lospec `.hex` file (`upload:<name>`, `jobcli --palette <file>`).
+ */
+function PaletteField({ value, onChange }: { value: string; onChange: (palette: string) => void }) {
+  const upload = useMutation({
+    mutationFn: (file: File) => uploadPixelImage(file),
+    onSuccess: (r) => onChange(`upload:${r.name}`),
+    onError: (e: Error) => toast(e.message, { tone: 'danger' }),
+  })
+  return (
+    <label className={FIELD}>
+      Palette
+      <select aria-label="Palette" className={SELECT} value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">from the image</option>
+        {paletteOptions(value).map((p) => <option key={p} value={p}>{paletteLabel(p)}</option>)}
+      </select>
+      <input
+        aria-label="Palette file"
+        type="file"
+        accept={PALETTE_FILE_ACCEPT}
+        className="text-ui"
+        onChange={(e) => {
+          const file = e.target.files?.[0]
+          if (file) upload.mutate(file)
+        }}
+      />
+      <span className="text-xs text-soft-foreground">{upload.isPending ? 'Uploading…' : '.gpl or .hex file (optional)'}</span>
+    </label>
+  )
+}
+
 export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id: string) => void }) {
   const queryClient = useQueryClient()
   const [tool, setTool] = useState<GenTool>('character8')
   const [backend, setBackend] = useState<'codex' | 'gpu'>('codex')
   const [description, setDescription] = useState('')
-  const [view, setView] = useState<'side' | 'low top-down' | 'high top-down'>('low top-down')
-  const [quality, setQuality] = useState<'standard' | 'hd'>('hd')
-  const [outline, setOutline] = useState<'' | 'black' | 'colored' | 'selective' | 'lineless'>('')
-  const [shading, setShading] = useState<'' | 'flat' | 'basic' | 'medium' | 'detailed' | 'highly-detailed'>('')
-  const [detail, setDetail] = useState<'' | 'low' | 'medium' | 'high'>('')
+  const [view, setViewRaw] = useState<'side' | 'low top-down' | 'high top-down'>('low top-down')
+  const [quality, setQualityRaw] = useState<'standard' | 'hd'>('hd')
+  const [outline, setOutlineRaw] = useState<'' | 'black' | 'colored' | 'selective' | 'lineless'>('')
+  const [shading, setShadingRaw] = useState<'' | 'flat' | 'basic' | 'medium' | 'detailed' | 'highly-detailed'>('')
+  const [detail, setDetailRaw] = useState<'' | 'low' | 'medium' | 'high'>('')
   const look = { quality, ...(outline ? { outline } : {}), ...(shading ? { shading } : {}), ...(detail ? { detail } : {}) }
 
-  const [palette, setPalette] = useState<Palette | ''>('')
+  const [palette, setPaletteRaw] = useState('')
   const [concept, setConcept] = useState<string | null>(null)
-  const [style, setStyle] = useState<string | null>(null)
-  const [size, setSize] = useState(48)
-  const [colors, setColors] = useState(16)
+  const [styleRef, setStyleRef] = useState<string | null>(null)
+  const [styleId, setStyleId] = useState('')
+  const styles = usePixelStyles()
+  const currentStyle = styles.data?.styles.find((s) => s.id === styleId)
+  const [size, setSizeRaw] = useState(48)
+  const [colors, setColorsRaw] = useState(16)
   const refs = useMemo(() => referenceOptions(jobs), [jobs])
   const sources = useMemo(() => editSourceOptions(jobs), [jobs])
   const [reference, setReference] = useState('')
-  const [animateSize, setAnimateSize] = useState('')
+  const [animateSize, setAnimateSizeRaw] = useState('')
   const [weapon, setWeapon] = useState<'' | 'sword' | 'staff' | 'bow'>('')
-  const [animateDescription, setAnimateDescription] = useState('')
+  const [feedback, setFeedback] = useState<AnimateFeedback>(ANIMATE_FEEDBACK_DEFAULTS)
+  const setFeedbackKey = <K extends keyof AnimateFeedback>(key: K, value: AnimateFeedback[K]) => setFeedback((f) => ({ ...f, [key]: value }))
   const [action, setAction] = useState('walk')
   const [frames, setFrames] = useState<4 | 6 | 8>(8)
   const [direction, setDirection] = useState('east')
   const [lower, setLower] = useState('')
   const [upper, setUpper] = useState('')
-  const [tileSize, setTileSize] = useState<16 | 24 | 32 | 48 | 64>(32)
+  const [tileSize, setTileSizeRaw] = useState<16 | 24 | 32 | 48 | 64>(32)
   const [kind, setKind] = useState<'scene' | 'map' | 'object'>('scene')
-  const [width, setWidth] = useState(256)
-  const [height, setHeight] = useState(144)
+  const [width, setWidthRaw] = useState(256)
+  const [height, setHeightRaw] = useState(144)
   const [items, setItems] = useState('')
   const [theme, setTheme] = useState('')
   const [source, setSource] = useState('')
   const [sourceUpload, setSourceUpload] = useState<string | null>(null)
   const [mask, setMask] = useState<string | null>(null)
   const [instruction, setInstruction] = useState('')
+  const { edited, mark, reset: resetEdited } = useEdited()
+  const [styleOnly, setStyleOnly] = useState<StyleOnly>({})
+  const setView = userSet(setViewRaw, mark, 'view')
+  const setQuality = userSet(setQualityRaw, mark, 'quality')
+  const setOutline = userSet(setOutlineRaw, mark, 'outline')
+  const setShading = userSet(setShadingRaw, mark, 'shading')
+  const setDetail = userSet(setDetailRaw, mark, 'detail')
+  const setPalette = userSet(setPaletteRaw, mark, 'palette')
+  const setSize = userSet(setSizeRaw, mark, 'size')
+  const setAnimateSize = userSet(setAnimateSizeRaw, mark, 'size')
+  const setColors = userSet(setColorsRaw, mark, 'colors')
+  const setTileSize = userSet(setTileSizeRaw, mark, 'tileSize')
+  const setWidth = userSet(setWidthRaw, mark, 'width')
+  const setHeight = userSet(setHeightRaw, mark, 'height')
+  useStyleDefaults(currentStyle, tool, tool === 'image' ? kind : undefined, (d) => {
+    resetEdited()
+    const only: StyleOnly = {}
+    if (d.view && tool === 'character8') setViewRaw(d.view)
+    if (d.palette) setPaletteRaw(d.palette)
+    if (d.colors !== undefined) {
+      setColorsRaw(clamp(d.colors, 4, 64))
+      if (!inRange(d.colors, 4, 64)) only.colors = d.colors
+    }
+    if (d.quality) setQualityRaw(d.quality)
+    if (d.outline) setOutlineRaw(d.outline)
+    if (d.shading) setShadingRaw(d.shading)
+    if (d.detail) setDetailRaw(d.detail)
+    if (tool === 'image') {
+      for (const [key, set] of [['width', setWidthRaw], ['height', setHeightRaw]] as const) {
+        const v = d[key]
+        if (v === undefined) continue
+        set(clamp(v, 16, 512))
+        if (!inRange(v, 16, 512)) only[key] = v
+      }
+    }
+    setStyleOnly(only)
+  })
+  const chooseStyle = (id: string) => {
+    setStyleId(id)
+    if (!id) setStyleOnly({})
+    if (!id && !keepsPaletteWithoutStyle(palette)) setPaletteRaw('')
+  }
+  const styleValue = (key: keyof StyleOnly) => (styleId && !edited.has(key) ? styleOnly[key] : undefined)
 
   const start = useMutation({
-    mutationFn: (input: CreatePixelJobInput) => createPixelJob(input),
+    mutationFn: (input: CreatePixelJobInput) => createPixelJob(styledPayload(input, styleId, edited)),
     onSuccess: (r) => {
       toast(`Started ${r.jobId}`)
       void queryClient.invalidateQueries({ queryKey: queryKeys.pixelStudio.jobs() })
@@ -400,15 +597,15 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
   const submit = (e: FormEvent) => {
     e.preventDefault()
     if (tool === 'character8') {
-      start.mutate({ tool, description, size, colors, view, ...look, backend, ...pal, ...(concept ? { concept } : {}), ...(style ? { styles: [style] } : {}) })
+      start.mutate({ tool, description, size, colors, view, ...look, backend, ...pal, ...(concept ? { concept } : {}), ...(styleRef ? { styles: [styleRef] } : {}) })
     } else if (tool === 'animate') {
-      start.mutate({ tool, reference: reference || refs[0]?.value || '', action, frames, direction, ...(animateSize ? { size: Number(animateSize) } : {}), ...(weapon ? { weapon } : {}), ...(animateDescription ? { description: animateDescription } : {}), colors, ...look, backend, ...pal })
+      start.mutate({ tool, reference: reference || refs[0]?.value || '', action, frames, direction, ...(animateSize ? { size: Number(animateSize) } : {}), ...(weapon ? { weapon } : {}), ...animateFeedbackPayload(feedback), colors, ...look, backend, ...pal })
     } else if (tool === 'tileset') {
       start.mutate({ tool, lower, upper, tileSize, colors, ...look, backend, ...pal })
     } else if (tool === 'image') {
       start.mutate({ tool, description, kind, width, height, colors, ...look, backend, ...pal })
     } else if (tool === 'ui') {
-      start.mutate({ tool, items: parseItems(items), theme, size, colors, ...look, backend, ...pal, ...(style ? { styles: [style] } : {}) })
+      start.mutate({ tool, items: parseItems(items), theme, size, colors, ...look, backend, ...pal, ...(styleRef ? { styles: [styleRef] } : {}) })
     } else if (tool === 'edit') {
       const src = sourceUpload ? `upload:${sourceUpload}` : source || sources[0]?.value || ''
       start.mutate({ tool, source: src, instruction, ...look, backend, ...(mask ? { mask } : {}) })
@@ -422,13 +619,20 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
     (tool === 'edit' && !sourceUpload && sources.length === 0) ||
     (tool === 'ui' && parseItems(items).length === 0)
 
+  if (tool === 'forma') return <FormaForm onTool={setTool} onStarted={onStarted} />
+  if (tool === 'model3d') {
+    return <Model3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
+  }
+  if (tool === 'building3d') {
+    return <Building3dForm jobs={jobs} onTool={setTool} onStarted={onStarted} />
+  }
   if (!['character8', 'animate', 'tileset', 'image', 'ui', 'edit'].includes(tool)) {
-    return <NewToolForm tool={tool} jobs={jobs} onTool={setTool} onStarted={onStarted} />
+    return <NewToolForm tool={tool} jobs={jobs} onTool={setTool} onStarted={onStarted} styleId={styleId} onStyle={chooseStyle} />
   }
 
   return (
     <form data-slot="pixel-generate" onSubmit={submit} className="flex max-w-2xl flex-col gap-3">
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 sm:grid-cols-3">
         <label className={FIELD}>
           Tool
           <select aria-label="Tool" className={SELECT} value={tool} onChange={(e) => setTool(e.target.value as GenTool)}>
@@ -438,9 +642,10 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
             <option value="image">Scene, map or object</option>
             <option value="ui">UI elements</option>
             <option value="edit">Edit / inpaint an image</option>
-            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47'] as const).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}
+            {(['isometric', 'platformer', 'interpolate', 'rotate', 'resize', 'vfx', 'tileset47', 'model3d', 'building3d', 'forma'] as const).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}
           </select>
         </label>
+        <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />
         <label className={FIELD}>
           Generator
           <select aria-label="Generator" className={SELECT} value={backend} onChange={(e) => setBackend(e.target.value as typeof backend)}>
@@ -449,6 +654,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
           </select>
         </label>
       </div>
+      <StyleReferences style={currentStyle} tool={tool} kind={tool === 'image' ? kind : undefined} />
 
       {needsDescription && (
         <label className={FIELD}>
@@ -461,7 +667,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
       {tool === 'character8' && (
         <div className="grid gap-3 sm:grid-cols-2">
           <UploadField label="Concept art or sketch" value={concept} onChange={setConcept} />
-          <UploadField label="Style reference" value={style} onChange={setStyle} />
+          <UploadField label="Style reference" value={styleRef} onChange={setStyleRef} />
           <label className={FIELD}>
             View
             <select aria-label="View" className={SELECT} value={view} onChange={(e) => setView(e.target.value as typeof view)}>
@@ -483,7 +689,13 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
             </select>
           </label>
           <label className={FIELD}>Weapon<select aria-label="Weapon" className={SELECT} value={weapon} onChange={(e) => setWeapon(e.target.value as typeof weapon)}><option value="">None</option>{(['sword', 'staff', 'bow'] as const).map((w) => <option key={w} value={w}>{w}</option>)}</select></label>
-          <label className={FIELD}>Description<Textarea aria-label="Description" maxLength={500} value={animateDescription} onChange={(e) => setAnimateDescription(e.target.value)} /></label>
+          <label className={FIELD}>Look (identity)<Textarea aria-label="Look" maxLength={500} value={feedback.look} onChange={(e) => setFeedbackKey('look', e.target.value)} placeholder="optional: what the character looks like, e.g. adult courier, orange jacket, cyan visor" /></label>
+          <label className={FIELD}>Motion<Textarea aria-label="Motion" maxLength={500} value={feedback.motion} onChange={(e) => setFeedbackKey('motion', e.target.value)} placeholder="optional: how it moves, e.g. heavy limping walk, left arm swinging" /></label>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className={FIELD}>Body type<select aria-label="Body type" className={SELECT} value={feedback.body} onChange={(e) => setFeedbackKey('body', e.target.value as AnimateFeedback['body'])}>{(['biped', 'quadruped', 'flyer', 'blob'] as const).map((b) => <option key={b} value={b}>{b}</option>)}</select></label>
+            <label className={FIELD}>Attachments<select aria-label="Attachments" className={SELECT} value={feedback.attachments} onChange={(e) => setFeedbackKey('attachments', e.target.value as AnimateFeedback['attachments'])}><option value="full">full (reference + guides)</option><option value="minimal">minimal</option></select></label>
+            <label className={cn(FIELD, 'justify-end')}><span className="flex items-center gap-2"><input aria-label="Pose guide" type="checkbox" checked={feedback.poseGuide} onChange={(e) => setFeedbackKey('poseGuide', e.target.checked)} /> Pose guide</span></label>
+          </div>
           <div className="grid gap-3 sm:grid-cols-3">
             <label className={FIELD}>
               Action
@@ -539,11 +751,11 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
           </label>
           <label className={FIELD}>
             Width
-            <Input aria-label="Width" type="number" min={16} max={512} value={width} onChange={(e) => setWidth(Number(e.target.value))} />
+            {styleValue('width') !== undefined ? <StyleValue label="Width" value={styleValue('width')!} onChange={() => mark('width')} /> : <Input aria-label="Width" type="number" min={16} max={512} value={width} onChange={(e) => setWidth(Number(e.target.value))} />}
           </label>
           <label className={FIELD}>
             Height
-            <Input aria-label="Height" type="number" min={16} max={512} value={height} onChange={(e) => setHeight(Number(e.target.value))} />
+            {styleValue('height') !== undefined ? <StyleValue label="Height" value={styleValue('height')!} onChange={() => mark('height')} /> : <Input aria-label="Height" type="number" min={16} max={512} value={height} onChange={(e) => setHeight(Number(e.target.value))} />}
           </label>
         </div>
       )}
@@ -559,7 +771,7 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
               Theme
               <Input aria-label="Theme" value={theme} onChange={(e) => setTheme(e.target.value)} placeholder="dark fantasy RPG" />
             </label>
-            <UploadField label="Style reference" value={style} onChange={setStyle} />
+            <UploadField label="Style reference" value={styleRef} onChange={setStyleRef} />
           </div>
         </>
       )}
@@ -594,15 +806,9 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
           )}
           <label className={FIELD}>
             Colors
-            <Input aria-label="Colors" type="number" min={4} max={64} value={colors} onChange={(e) => setColors(Number(e.target.value))} />
+            {styleValue('colors') !== undefined ? <StyleValue label="Colors" value={styleValue('colors')!} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={4} max={128} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}
           </label>
-          <label className={FIELD}>
-            Palette
-            <select aria-label="Palette" className={SELECT} value={palette} onChange={(e) => setPalette(e.target.value as Palette | '')}>
-              <option value="">from the image</option>
-              {PALETTES.map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
-          </label>
+          <PaletteField value={palette} onChange={setPalette} />
           {
             <label className={FIELD}>
               Quality
@@ -631,27 +837,59 @@ export function Generate({ jobs, onStarted }: { jobs: PixelJob[]; onStarted: (id
 }
 
 /** Inputs for the additional PixelForge pipelines. Files are uploads or library references. */
-export function NewToolForm({ tool, jobs, onTool, onStarted }: { tool: GenTool; jobs: PixelJob[]; onTool: (tool: GenTool) => void; onStarted: (id: string) => void }) {
+export function NewToolForm({ tool, jobs, onTool, onStarted, styleId: styleProp, onStyle }: { tool: GenTool; jobs: PixelJob[]; onTool: (tool: GenTool) => void; onStarted: (id: string) => void; styleId?: string; onStyle?: (id: string) => void }) {
   const queryClient = useQueryClient()
+  const [localStyle, setLocalStyle] = useState(styleProp ?? '')
+  const styleId = styleProp ?? localStyle
+  const styles = usePixelStyles()
+  const currentStyle = styles.data?.styles.find((s) => s.id === styleId)
   const [backend, setBackend] = useState<'codex' | 'gpu'>('codex')
-  const [quality, setQuality] = useState<'standard' | 'hd'>('hd')
-  const [outline, setOutline] = useState<'' | 'black' | 'colored' | 'selective' | 'lineless'>('')
-  const [shading, setShading] = useState<'' | 'flat' | 'basic' | 'medium' | 'detailed' | 'highly-detailed'>('')
-  const [detail, setDetail] = useState<'' | 'low' | 'medium' | 'high'>('')
+  const [quality, setQualityRaw] = useState<'standard' | 'hd'>('hd')
+  const [outline, setOutlineRaw] = useState<'' | 'black' | 'colored' | 'selective' | 'lineless'>('')
+  const [shading, setShadingRaw] = useState<'' | 'flat' | 'basic' | 'medium' | 'detailed' | 'highly-detailed'>('')
+  const [detail, setDetailRaw] = useState<'' | 'low' | 'medium' | 'high'>('')
   const [edgeOutline, setEdgeOutline] = useState<'all' | 'outer'>('all')
   const [description, setDescription] = useState('')
   const [lower, setLower] = useState('')
   const [upper, setUpper] = useState('')
   const [material, setMaterial] = useState('')
   const [decoration, setDecoration] = useState('')
-  const [tileSize, setTileSize] = useState(32)
+  const [tileSize, setTileSizeRaw] = useState(32)
   const [blockHeight, setBlockHeight] = useState(0)
-  const [size, setSize] = useState(48)
-  const [colors, setColors] = useState(16)
+  const [size, setSizeRaw] = useState(48)
+  const [colors, setColorsRaw] = useState(16)
   const [frames, setFrames] = useState(8)
   const [inbetweens, setInbetweens] = useState(1)
   const [direction, setDirection] = useState<'south' | 'south-west' | 'west' | 'north-west' | 'north' | 'north-east' | 'east' | 'south-east' | 'all'>('east')
-  const [palette, setPalette] = useState<Palette | ''>('')
+  const [palette, setPaletteRaw] = useState('')
+  const { edited, mark, reset: resetEdited } = useEdited()
+  const [styleOnly, setStyleOnly] = useState<StyleOnly>({})
+  const setQuality = userSet(setQualityRaw, mark, 'quality')
+  const setOutline = userSet(setOutlineRaw, mark, 'outline')
+  const setShading = userSet(setShadingRaw, mark, 'shading')
+  const setDetail = userSet(setDetailRaw, mark, 'detail')
+  const setPalette = userSet(setPaletteRaw, mark, 'palette')
+  const setSize = userSet(setSizeRaw, mark, 'size')
+  const setColors = userSet(setColorsRaw, mark, 'colors')
+  const setTileSize = userSet(setTileSizeRaw, mark, 'tileSize')
+  const minColors = tool === 'vfx' ? 2 : 4
+  const chooseStyle = (id: string) => {
+    if (onStyle) onStyle(id)
+    else setLocalStyle(id)
+    if (!id) setStyleOnly({})
+    if (!id && !keepsPaletteWithoutStyle(palette)) setPaletteRaw('')
+  }
+  useStyleDefaults(currentStyle, tool, undefined, (d) => {
+    resetEdited()
+    if (d.palette) setPaletteRaw(d.palette)
+    if (d.colors !== undefined) setColorsRaw(clamp(d.colors, minColors, 64))
+    setStyleOnly(d.colors !== undefined && !inRange(d.colors, minColors, 64) ? { colors: d.colors } : {})
+    if (d.quality) setQualityRaw(d.quality)
+    if (d.outline) setOutlineRaw(d.outline)
+    if (d.shading) setShadingRaw(d.shading)
+    if (d.detail) setDetailRaw(d.detail)
+  })
+  const styleColors = styleId && !edited.has('colors') ? styleOnly.colors : undefined
   const [reference, setReference] = useState('')
   const [referenceUpload, setReferenceUpload] = useState<string | null>(null)
   const [end, setEnd] = useState('')
@@ -668,7 +906,7 @@ export function NewToolForm({ tool, jobs, onTool, onStarted }: { tool: GenTool; 
   const selectedSheet = sheets.find((j) => j.id === sheet) ?? sheets[0]
   const common = { backend, quality, ...(outline ? { outline } : {}), ...(shading ? { shading } : {}), ...(detail ? { detail } : {}) }
   const pal = palette ? { palette } : {}
-  const start = useMutation({ mutationFn: (input: CreatePixelJobInput) => createPixelJob(input), onSuccess: (r) => { void queryClient.invalidateQueries({ queryKey: queryKeys.pixelStudio.jobs() }); onStarted(r.jobId) }, onError: (e: Error) => toast(e.message, { tone: 'danger' }) })
+  const start = useMutation({ mutationFn: (input: CreatePixelJobInput) => createPixelJob(styledPayload(input, styleId, edited)), onSuccess: (r) => { void queryClient.invalidateQueries({ queryKey: queryKeys.pixelStudio.jobs() }); onStarted(r.jobId) }, onError: (e: Error) => toast(e.message, { tone: 'danger' }) })
   const submit = (e: FormEvent) => {
     e.preventDefault()
     if (tool === 'isometric') start.mutate({ tool, description, tileSize, blockHeight, colors, edgeOutline, ...pal, ...common })
@@ -684,7 +922,9 @@ export function NewToolForm({ tool, jobs, onTool, onStarted }: { tool: GenTool; 
     <UploadField label={`${label} upload`} value={upload} onChange={setUpload} />
   </div>
   return <form data-slot="pixel-generate" onSubmit={submit} className="flex max-w-2xl flex-col gap-3">
-    <label className={FIELD}>Tool<select aria-label="Tool" className={SELECT} value={tool} onChange={(e) => onTool(e.target.value as GenTool)}>{(Object.keys(TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{TOOL_LABEL[t]}</option>)}</select></label>
+    <label className={FIELD}>Tool<select aria-label="Tool" className={SELECT} value={tool} onChange={(e) => onTool(e.target.value as GenTool)}>{(Object.keys(GEN_TOOL_LABEL) as GenTool[]).map((t) => <option key={t} value={t}>{GEN_TOOL_LABEL[t]}</option>)}</select></label>
+    <StyleSelect styles={styles} value={styleId} onChange={chooseStyle} />
+    <StyleReferences style={currentStyle} tool={tool} />
     <label className={FIELD}>Generator<select aria-label="Generator" className={SELECT} value={backend} onChange={(e) => setBackend(e.target.value as typeof backend)}><option value="codex">Codex image_gen</option><option value="gpu">GPU cezar</option></select></label>
     {(tool === 'isometric' || tool === 'vfx') && <label className={FIELD}>Description<Textarea aria-label="Description" required minLength={3} value={description} onChange={(e) => setDescription(e.target.value)} /></label>}
     {tool === 'platformer' && <><label className={FIELD}>Material<Input aria-label="Material" required minLength={2} value={material} onChange={(e) => setMaterial(e.target.value)} /></label><label className={FIELD}>Decoration<Input aria-label="Decoration" value={decoration} onChange={(e) => setDecoration(e.target.value)} /></label></>}
@@ -697,8 +937,8 @@ export function NewToolForm({ tool, jobs, onTool, onStarted }: { tool: GenTool; 
     {tool === 'rotate' && <label className={FIELD}>Direction<select aria-label="Direction" className={SELECT} value={direction} onChange={(e) => setDirection(e.target.value as typeof direction)}>{['south','south-west','west','north-west','north','north-east','east','south-east','all'].map((d) => <option key={d}>{d}</option>)}</select></label>}
     {(tool === 'resize' || tool === 'vfx') && <label className={FIELD}>Size<Input aria-label="Size" type="number" min={tool === 'vfx' ? 8 : 1} max={tool === 'vfx' ? 128 : 512} value={size} onChange={(e) => setSize(Number(e.target.value))} /></label>}
     {tool === 'vfx' && <label className={FIELD}>Frames<Input aria-label="Frames" type="number" min={4} max={16} value={frames} onChange={(e) => setFrames(Number(e.target.value))} /></label>}
-    {['isometric', 'platformer', 'tileset47', 'vfx'].includes(tool) && <label className={FIELD}>Colors<Input aria-label="Colors" type="number" min={tool === 'vfx' ? 2 : 4} max={64} value={colors} onChange={(e) => setColors(Number(e.target.value))} /></label>}
-    {['isometric', 'platformer', 'tileset47'].includes(tool) && <label className={FIELD}>Palette<select aria-label="Palette" className={SELECT} value={palette} onChange={(e) => setPalette(e.target.value as typeof palette)}><option value="">from the image</option>{PALETTES.map((p) => <option key={p}>{p}</option>)}</select></label>}
+    {['isometric', 'platformer', 'tileset47', 'vfx'].includes(tool) && <label className={FIELD}>Colors{styleColors !== undefined ? <StyleValue label="Colors" value={styleColors} onChange={() => mark('colors')} /> : <Input aria-label="Colors" type="number" min={minColors} max={128} value={colors} onChange={(e) => setColors(Number(e.target.value))} />}</label>}
+    {['isometric', 'platformer', 'tileset47'].includes(tool) && <PaletteField value={palette} onChange={setPalette} />}
     <label className={FIELD}>Quality<select aria-label="Quality" className={SELECT} value={quality} onChange={(e) => setQuality(e.target.value as typeof quality)}><option value="hd">HD</option><option value="standard">standard</option></select></label>
     <label className={FIELD}>Outline<select aria-label="Outline" className={SELECT} value={outline} onChange={(e) => setOutline(e.target.value as typeof outline)}><option value="">Quality default</option>{['black','colored','selective','lineless'].map((v) => <option key={v}>{v}</option>)}</select></label>
     <label className={FIELD}>Shading<select aria-label="Shading" className={SELECT} value={shading} onChange={(e) => setShading(e.target.value as typeof shading)}><option value="">Quality default</option>{['flat','basic','medium','detailed','highly-detailed'].map((v) => <option key={v}>{v}</option>)}</select></label>
