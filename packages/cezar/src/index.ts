@@ -49,6 +49,7 @@ import { WorkspaceSemaphore } from './workspace/semaphore.ts';
 import { runTaskCommand } from './dispatch/task-cli.ts';
 import { runAutomationCommand } from './automations/automation-cli.ts';
 import { runHandoffCommand } from './handoff-cli.ts';
+import { runContextCli } from './context-map-cli.ts';
 import { apiOrigin } from './api-origin.ts';
 import { pickStartupPort } from './startup-port.ts';
 import { runRunsCommand } from './runs/runs-cli.ts';
@@ -83,6 +84,7 @@ Usage:
   cezar runs list           list a running cockpit's tasks from a shell (CEZ_API_URL=http://127.0.0.1:4321)
   cezar impact <evidence|render>  collect evidence for, and render, an impact report
                             (local, no cockpit; paths default to $CEZ_ARTIFACTS_DIR)
+  cezar context "<query>"   bounded local TS/JS source map (--max-chars 1000..16000)
   cezar init                scaffold .ai/cezar/ (example workflow + skill)
   cezar projects            list the projects this cockpit serves
                             (also: projects add [<dir>] · projects remove <id>)
@@ -155,6 +157,11 @@ async function main(): Promise<void> {
   // `cez automation …` (spec 2026-09-13-automations-from-prompt): same shape, same reason.
   if (process.argv[2] === 'automation') {
     process.exitCode = await runAutomationCommand(process.argv.slice(3));
+    return;
+  }
+  // Local source navigation, without booting a cockpit or an agent.
+  if (process.argv[2] === 'context') {
+    process.exitCode = await runContextCli(process.argv.slice(3));
     return;
   }
   // `cez handoff …`: an agent's own handoff file (CEZ_HANDOFF_FILE), no server involved.

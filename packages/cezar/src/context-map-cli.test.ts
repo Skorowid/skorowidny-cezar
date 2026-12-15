@@ -29,3 +29,9 @@ it('prints bounded current context, treats a miss as success and unavailable Git
     expect(output.mock.calls.at(-1)?.[0]).toContain('No match');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('shows command help without scanning a repository', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  expect(await runContextCli(['--help'], '/nonexistent/context-help')).toBe(0);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('Usage: cezar context'));
+});

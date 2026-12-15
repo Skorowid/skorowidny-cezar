@@ -3,6 +3,7 @@ import { buildContextMap, renderContextMap } from './context-map.ts';
 /** Adapter for `cezar context`; the caller owns process.exitCode. */
 export async function runContextCli(args: string[], cwd = process.cwd()): Promise<number> {
   const usage = 'Usage: cezar context <query> [--max-chars N] (1000..16000; default 8000)';
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) { console.log(usage); return 0; }
   let query: string | undefined;
   let maxChars = 8000;
   let hasBudget = false;

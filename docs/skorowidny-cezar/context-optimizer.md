@@ -1,15 +1,21 @@
 # Local context optimizer
 
-Author: Skorowid. Version: 1. Date: 2026-12-15. Status: implemented library and CLI adapter; parent task owns CLI registration.
+Author: Skorowid. Version: 1. Date: 2026-12-15. Status: implemented and integrated into the CLI and common task instructions.
 
 The local context mapper helps an agent choose small source reads instead of opening broad parts of a repository. It emits file names, exported names, literal import specifiers and direct relative importers with line numbers. It does not shorten instructions, requests, history or tool results, and it does not claim measured token or billing savings.
 
 ```sh
-cezar context 'RunManager'
+cezar context 'fetchPrWatchFingerprint'
 cezar context 'git-worktree' --max-chars 4000
 ```
 
 Quote a multiword query as one argument. The default output budget is 8,000 characters; allowed budgets are integers from 1,000 through 16,000, including metadata and the trailing newline. Queries contain 1–1,000 characters. Query text is never evaluated as a regular expression or shell command. Invalid arguments return code 2; an unavailable repository returns 1; matches and explicit no-match results return 0.
+
+## Why this slice instead of installing Graphify
+
+[Graphify](https://graphify.com/) describes a persistent code graph queried by assistants, with a locally running engine. The useful idea for this fork is targeted navigation before broad reads. This implementation deliberately stays within the existing Node stack and needs no external package, service, assistant configuration or credential. It is a bounded TS/JS navigation helper, not Graphify compatibility or a substitute for its semantic graph. Indexing more languages, persistent incremental graphs and model-specific token accounting remain future work; no marketing savings multiplier is used as evidence.
+
+The second optimization is independent of source lookup: the v0.20 monitoring backport avoids invoking a model for an unchanged PR. It still wakes on changes/probe failure and periodically after five quiet checks; lifetime wake limits and dispatch supervision remain enforced. This avoids whole idle turns rather than silently deleting context.
 
 ## Data and limits
 
@@ -31,7 +37,7 @@ Direct importer links are resolved only among scanned files using relative paths
 
 ## Integration and verification
 
-`packages/cezar/src/context-map.ts` exports `buildContextMap(query, cwd?)`, `renderContextMap(map, maxChars?)`, data types and `CONTEXT_LIMITS`. The library does not print. `context-map-cli.ts` exports `runContextCli(args: string[], cwd?: string): Promise<number>`, which prints the bounded result and returns the exit code without exiting the host process. The parent integration owns routing `cezar context` to this adapter.
+`packages/cezar/src/context-map.ts` exports `buildContextMap(query, cwd?)`, `renderContextMap(map, maxChars?)`, data types and `CONTEXT_LIMITS`. The library does not print. `context-map-cli.ts` exports `runContextCli(args: string[], cwd?: string): Promise<number>`, which prints the bounded result and returns the exit code without exiting the host process. `index.ts` routes `cezar context` to this adapter before cockpit startup. Common handoff instructions advertise it for bounded source exploration on new and continued tasks.
 
 From `packages/cezar`, with existing workspace dependencies:
 

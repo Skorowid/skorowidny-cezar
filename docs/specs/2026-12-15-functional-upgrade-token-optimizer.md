@@ -1,6 +1,6 @@
 # Functional upgrade and local context optimizer
 
-Author: Skorowid. Version: 1. Date: 2026-12-15. Status: implementation specification.
+Author: Skorowid. Version: 1. Date: 2026-12-15. Status: implemented; verification recorded in docs/audits/2026-12-15-upgrade-token-optimizer.md.
 
 ## Goal and scope
 Upgrade useful functionality of the 0.19 fork without restoring external telemetry, skills auto-update or replacing the dispatch cockpit. Upstream latest server release verified on 2026-12-15 is 0.20.0 (2e6b2fd53c779f03d99cb81ffe0c579a53102ae3). Its earlier merge was reverted; selective backports must not claim a full 0.20 upgrade.

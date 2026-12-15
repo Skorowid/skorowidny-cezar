@@ -1,5 +1,12 @@
 # skorowidny-cezar changes
 
+## 2026-12-15 — Functional 0.20 backports and local token optimization
+
+- Retain the 0.19 baseline and dispatch cockpit; selectively integrate v0.20 PR monitoring, dispatch accounts, exclusive `init` writes and descriptor-bound launch-key I/O. Source commits are recorded in `fork/upstream.json`. No telemetry, star-count or skills auto-update was restored.
+- An unchanged monitored PR spends a bounded check without invoking a model. Changes, probe failures and periodic fallback still wake the task; existing pause and child-supervision behavior is preserved.
+- `cezar context "query" --max-chars 4000` provides bounded local TS/JS navigation (tracked files, exported names, imports, direct importers and lines). Common task instructions advertise the command. No uploads, new dependencies or silent removal of conversation context. This is a lexical helper, not a full semantic graph or a measured billing-savings claim.
+- [Usage and limitations](context-optimizer.md), [specification](../specs/2026-12-15-functional-upgrade-token-optimizer.md), [verification audit](../audits/2026-12-15-upgrade-token-optimizer.md).
+
 ## 2026-11-27 — Runner tests used the real CLIs; a restart could resume a task twice
 
 - `packages/cezar/vitest.setup.ts` imported the usage-limit monitor at the top (0192afa4). A module the setup file imports loads before a test file's `vi.mock`, so every runner it pulled in kept the real `node:child_process`: the claude/junie SIGTERM-escalation, EPIPE, provider-list, config and fallback suites spawned real CLIs instead of their fakes and failed on CI and here alike (11 of the 13 red files). The import now happens in `beforeEach`.

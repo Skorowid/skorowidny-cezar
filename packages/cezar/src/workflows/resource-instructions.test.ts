@@ -16,3 +16,12 @@ describe('HANDOFF_INSTRUCTIONS resource rules', () => {
     expect(HANDOFF_INSTRUCTIONS).not.toContain('\\`');
   });
 });
+
+describe('local source navigation instructions', () => {
+  it('exposes the bounded command without replacing source verification or user instructions', () => {
+    expect(HANDOFF_INSTRUCTIONS).toContain('node "$CEZ_BIN" context "symbol or file" --max-chars 4000');
+    expect(HANDOFF_INSTRUCTIONS).toContain('Then read the relevant source');
+    expect(HANDOFF_INSTRUCTIONS).toContain('Do not truncate user instructions or task history');
+    expect(HANDOFF_INSTRUCTIONS).not.toContain('\\`');
+  });
+});
