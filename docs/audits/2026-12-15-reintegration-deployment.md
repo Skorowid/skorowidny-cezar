@@ -1,6 +1,6 @@
 # Ponowna integracja aktualizacji i przygotowanie wdrożenia
 
-Autor: Skorowid. Wersja: 1. Data: 2026-12-15. Status: kandydat, review i wdrożenie oczekujące.
+Autor: Skorowid. Wersja: 1. Data: 2026-12-15. Status: wdrożone i zweryfikowane.
 
 ## Zakres
 
@@ -57,3 +57,21 @@ Weryfikacja nowej zmiany:
 npm run test:package po drugiej korekcie: 34/34 PASS, /tmp/cez-sparse-package.log.
 
 Kolejny review musi potwierdzić nowy SHA przed wdrożeniem.
+
+## Wdrożenie i weryfikacja końcowa
+
+Claude APPROVE: raport `3b3603d5` na `cez/de27a5df`, dokładny zaakceptowany i wdrożony kod `8660cd8b2c0aae43f43b8084b6692e18aa07a4da`. Raport review pozostał na osobnej gałęzi, aby nie zmieniać SHA paczki. Po odczytaniu raportu rodzic powtórzył 32 testy sparse/context/CLI: PASS.
+
+- Release: `/home/vix/.local/share/skorowidny-cezar/releases/8660cd8b`.
+- Tarball SHA256: `b405005e3deec76c1182536c32cf960ec9f5c517b544d686a847a56c2291b688`.
+- Instalacja `npm install --omit=dev`: PASS. Wszystkie 1110 plików dist identyczne z tarballem, bez ręcznych łatek po instalacji.
+- Izolowany smoke zainstalowanej paczki: CLI context PASS, health / strona główna / API runs: 200. Proces smoke zakończony.
+- Przed przełączeniem brak innych zadań running/queued; istniejące zadania waiting nie były wznawiane ręcznie. Kopia launchera: `~/.local/share/skorowidny-cezar/cezar-local.before-8660cd8b`.
+- Przełączenie przez jednorazową usługę `cez-deploy-8660cd8b` poza cgroup cockpitu, ze sprawdzeniem niezmienionego launchera i automatycznym rollbackiem przy nieudanym starcie. Skrypt: `~/.local/share/skorowidny-cezar/deploy-8660cd8b.py`.
+- Wdrożenie zakończone **2026-12-15 23:33:14 CET**. Usługa cezar.service aktywna, PID **1922149**, start **23:33:12 CET**. Jednorazowy deploy zakończony sukcesem, bez rollbacku.
+- Po restarcie rodzic niezależnie odczytał `/proc/1922149/cmdline`: Node uruchamia dist/index.js z release8660cd8b, zgodnie z launcherem i SOURCE_SHA. HTTP health, /, /api/v1/runs i /api/v1/p/skorowidny-cezar/runs: **200**. Zainstalowany `context isPixelLauncher --max-chars 1500`: kod 0, trafienie pixel-studio.ts.
+- Serwer automatycznie wznowił tę sesję. Dodatkowy POST continue skryptu otrzymał 409, bo wznowienie już trwało; nie jest to błąd wdrożenia ani brak weryfikacji.
+
+Wynik skryptu: Assets `deployment-result.json`, zapis także w `~/.local/share/skorowidny-cezar/deployments.log`. Dane i ustawienia nie były zmieniane przez skrypt wdrożenia; podmieniono wyłącznie launcher. Poprzedni release zachowany. Nie wykonano push ani merge do gałęzi bazowej.
+
+To funkcjonalne backporty na bazie **0.19.0**, nie pełne wydanie upstream0.20. Zachowane Pixel Studio/Forma i sparse checkout. Bez przywracania usuniętej telemetrii. Optymalizator pozostaje heurystyczny; Git listing >2MiB zwraca unavailable (dotyczy PixelArt), a oszczędności rachunków nie były mierzone. Znane nieblokujące okno awarii przed zapisem sparse marker i zachowanie niedokończonego checkoutu opisuje review Claude; są takie same jak w poprzednim release.
