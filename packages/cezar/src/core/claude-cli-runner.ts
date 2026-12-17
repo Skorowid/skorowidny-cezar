@@ -125,7 +125,7 @@ export class ClaudeCliRunner implements AgentRunner {
     onEvent?: (event: AgentEvent) => void,
     opts: SessionOptions = {},
   ): AgentSession {
-    const mcpConfig = writeClaudeMcpConfig(spec.mcpServers);
+    const mcpConfig = writeClaudeMcpConfig(spec.readOnly ? undefined : spec.mcpServers);
     const promptFile = writeClaudeSystemPromptFile(appendClaudeSystemPrompt(spec.systemPrompt));
     const args = buildClaudeArgs(spec, process.env, mcpConfig?.path, promptFile?.path);
     watchOwnSignals();
@@ -442,7 +442,7 @@ export function buildClaudeArgs(
     '--verbose',
     '--include-partial-messages',
     '--permission-mode',
-    env.CEZ_APPROVAL_GATE === '1' ? 'acceptEdits' : 'dontAsk',
+    !spec.readOnly && env.CEZ_APPROVAL_GATE === '1' ? 'acceptEdits' : 'dontAsk',
   ];
   if (systemPromptFilePath) args.push('--append-system-prompt-file', systemPromptFilePath);
   else args.push('--append-system-prompt', appendClaudeSystemPrompt(spec.systemPrompt));
@@ -456,10 +456,14 @@ export function buildClaudeArgs(
       args.push('--session-id', spec.sessionId);
     }
   }
-  const allowed = buildAllowedTools(spec.allowedTools ?? [], spec.bashAllowlist);
+  const allowed = spec.readOnly ? ['Read', 'Grep', 'Glob'] : buildAllowedTools(spec.allowedTools ?? [], spec.bashAllowlist);
+  if (spec.readOnly) {
+    // An allowlist alone can inherit write permissions or MCP tools from user settings.
+    args.push('--safe-mode', '--tools', allowed.join(','), '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}');
+  }
   // Private MCP servers (spec 2026-10-07-private-project-mcp): `--mcp-config` ADDS to the repo's
   // own MCP config, and their tools are allowed — `dontAsk` would deny every one of them otherwise.
-  if (mcpConfigPath && spec.mcpServers?.length) {
+  if (!spec.readOnly && mcpConfigPath && spec.mcpServers?.length) {
     args.push('--mcp-config', mcpConfigPath);
     allowed.push(...claudeMcpAllowRules(spec.mcpServers));
   }

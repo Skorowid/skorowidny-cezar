@@ -66,6 +66,8 @@ export interface AgentRunSpec {
    *  unrestricted unless `bashAllowlist` is set, so treat the default as
    *  full shell access in `cwd`, not a sandboxed allowlist (#430). */
   allowedTools?: string[];
+  /** Enforced file-reading dispatch mode; unsupported runners must refuse to spawn. */
+  readOnly?: boolean;
   /** When `Bash` is allowed, restrict it to commands starting with one of these. */
   bashAllowlist?: string[];
   /** Extra directories the agent may read/write besides `cwd`. */

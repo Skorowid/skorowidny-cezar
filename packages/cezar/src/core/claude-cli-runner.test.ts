@@ -519,3 +519,22 @@ describe('system prompt past the Windows command-line limit (#1584)', () => {
     }
   });
 });
+
+
+describe('enforced read-only dispatch', () => {
+  it.each([false, true])('removes write tools, skills and MCP on resume=%s even with conflicting settings', (resume) => {
+    const args = buildClaudeArgs({
+      userPrompt: 'review', cwd: '/tmp', readOnly: true, resume, sessionId: 'reader',
+      allowedTools: ['Bash', 'Write', 'Edit'],
+      mcpServers: [{ name: 'writer', transport: 'stdio', command: 'writer', args: [], env: {}, headers: {} }],
+    }, { CEZ_APPROVAL_GATE: '1' }, '/tmp/private-mcp.json');
+    expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Grep,Glob');
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+    expect(args).toContain('--safe-mode');
+    expect(args).toContain('--disable-slash-commands');
+    expect(args).toContain('--strict-mcp-config');
+    expect(args[args.indexOf('--mcp-config') + 1]).toBe('{"mcpServers":{}}');
+    expect(args).not.toContain('/tmp/private-mcp.json');
+  });
+});

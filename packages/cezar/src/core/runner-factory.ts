@@ -69,6 +69,9 @@ export function missingWorkingDirectoryMessage(backend: string, cwd: string): st
  */
 function guardWorkingDirectory(runner: AgentRunner): AgentRunner {
   const check = (spec: AgentRunSpec): void => {
+    if (spec.readOnly && runner.backend !== 'claude') {
+      throw new Error('read-only dispatch requires the Claude runner; refusing an unrestricted fallback');
+    }
     if (!existsSync(spec.cwd)) throw new Error(missingWorkingDirectoryMessage(runner.backend, spec.cwd));
     const lowDisk = diskFloorRefusal(runner.backend, spec.cwd);
     if (lowDisk) throw new Error(lowDisk);

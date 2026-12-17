@@ -168,6 +168,24 @@ describe('automatic agent fallback', () => {
     expect(store.getRun(started.id)?.fallbackPolicy).toBeUndefined();
   }, 40_000);
 
+  it('a read-only dispatch child skips other providers and waits for its reset', async () => {
+    vi.stubEnv('CEZ_LIMIT_FALLBACK', '1');
+    try {
+      registerAccounts([]);
+      manager = new RunManager(store, repoRoot);
+      const started = manager.startRun(workflow, {
+        task: 'mock:limit', readOnly: true, runner: 'claude', dispatch: { rootRunId: 'parent', parentRunId: 'parent' },
+      });
+      await until(() => store.getRun(started.id)?.autoResumeAt !== undefined, 'auto-resume to arm');
+      const record = store.getRun(started.id);
+      expect(record?.runner).toBe('claude');
+      expect(record?.steps.some((step) => step.id.startsWith('continue-'))).toBe(false);
+      expect(messages(started.id).some((m) => m.includes('read-only dispatch requires Claude'))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 40_000);
+
   it('keeps graph workflows on the reset-time auto-resume even with fallback enabled', async () => {
     registerAccounts(['second']);
     await enable([{ provider: 'claude', profileId: 'second' }]);

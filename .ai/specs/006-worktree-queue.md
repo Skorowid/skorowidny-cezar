@@ -123,3 +123,11 @@ Hardening acceptance checks:
 - Two explicit worktree opt-out runs still serialize repository-root access by
   default; with `CEZ_DISABLE_REPO_LOCK=1`, two root runs may overlap and each
   emits a visible unsafe-mode note.
+
+
+## Non-Git reader exception (2026-12-10)
+
+The single-task degradation remains for writers. Explicitly enforced read-only
+dispatch children may run alongside an active parent under the normal resource gates;
+see [read-only dispatch](2026-12-10-read-only-dispatch.md). This does not disable the
+repository-root lease or infer filesystem isolation from a free-text scope.

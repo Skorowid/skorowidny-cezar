@@ -75,3 +75,13 @@ describe('createRunner refuses a volume below the free-space floor', () => {
     }
   });
 });
+
+
+describe('read-only dispatch cannot fall back to an unrestricted runner', () => {
+  it.each(RUNNER_IDS.filter(id => id !== 'claude'))('%s refuses both launch paths', async id => {
+    const runner = createRunner(id);
+    const spec = { userPrompt: 'read', cwd: tmpdir(), readOnly: true };
+    expect(() => runner.startSession(spec)).toThrow('read-only dispatch requires the Claude runner');
+    await expect(runner.run(spec)).rejects.toThrow('read-only dispatch requires the Claude runner');
+  });
+});

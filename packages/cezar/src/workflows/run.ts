@@ -110,7 +110,7 @@ import { backstopRender } from '../impact/publish.ts';
 // takes byte-for-byte the path it took before this feature existed.
 import type { DispatchInput, DispatchIntent, DispatchReport, RunDispatch } from '@open-mercato/cezar-contract';
 import { resolveCapabilities } from '../server/capabilities.ts';
-import { composeDispatchPrompt } from '../dispatch/prompts.ts';
+import { composeDispatchPrompt, READ_ONLY_DISPATCH_PROMPT } from '../dispatch/prompts.ts';
 import {
   appendLedger,
   inboxDigest,
@@ -134,6 +134,7 @@ import {
   handoffSectionExcerpt,
   inFlightChildren,
   isTerminalStatus,
+  isReadOnlyDispatch,
   pendingReportsBlock,
   progressingChildren,
   remainingBudgetUsd,
@@ -2472,7 +2473,7 @@ export class RunManager {
    * per-project `maxParallel` when the registry sets one (spec 2026-07-22,
    * inherits the workspace cap when unset). Legacy per-repo `maxParallel` keys
    * are ignored. A non-git directory degrades to 1 sequential run in the repo
-   * root (spec 006 degradation rule), which is always the tighter bound.
+   * root (spec 006 degradation rule), except enforced read-only dispatch children.
    */
   private async pump(): Promise<void> {
     this.reconcileMonitoringWakeTimers();
@@ -2509,10 +2510,11 @@ export class RunManager {
           const needed = floor * (1 + recentAdmissions(Date.now()));
           return available < needed ? { availableBytes: available, neededBytes: needed } : undefined;
         };
-        const capacity = () =>
+        const nonGitCapacity = (id: string) => repo !== null || this.busySlots() < 1 || isReadOnlyDispatch(this.store.getRun(id));
+        const capacity = (id: string) =>
           this.semaphore.busy() < maxParallel &&
           this.busySlots() < projectMax &&
-          (repo !== null || this.busySlots() < 1);
+          nonGitCapacity(id);
         // The usage-limit hold (spec 2026-08-03-auto-resume-after-usage-limit).
         //
         // A limit closes an ACCOUNT, not a run — so starting the next queued task walks it into
@@ -2543,9 +2545,9 @@ export class RunManager {
           const queued = this.store.getRun(id);
           if (queued && anyHold && accountHeldFor(queued, holds, defaultRunner ?? 'claude', this.askingAccounts())) return false;
           if (limitGate && !limitGate.admits(id)) return false;
-          // "Start now" goes over `maxParallel` on purpose, but a non-git root still runs one at a time.
-          if (this.startNowRequested.has(id)) return repo !== null || this.busySlots() < 1;
-          if (!capacity()) return false;
+          // "Start now" still cannot admit a second non-Git writer.
+          if (this.startNowRequested.has(id)) return nonGitCapacity(id);
+          if (!capacity(id)) return false;
           const short = forced ? undefined : memoryShortfall();
           if (short) this.memoryWaits.set(id, short);
           return !short;
@@ -3263,7 +3265,9 @@ export class RunManager {
     if (!this.dispatchReachable()) return;
     const dispatch = this.store.getRun(runId)?.dispatch;
     // The intent block belongs to the ROOT the user started; a child reads its order instead.
-    state.dispatchPrompt = composeDispatchPrompt(dispatch?.kind, dispatch?.parentRunId ? undefined : dispatch?.intent);
+    state.dispatchPrompt = isReadOnlyDispatch(this.store.getRun(runId))
+      ? READ_ONLY_DISPATCH_PROMPT
+      : composeDispatchPrompt(dispatch?.kind, dispatch?.parentRunId ? undefined : dispatch?.intent);
   }
 
   /**
@@ -3353,7 +3357,17 @@ export class RunManager {
     const dispatched = Boolean(ctx.state.dispatchedThisTurn);
     ctx.state.dispatchedThisTurn = false;
     if (!dispatch) return idle;
-    if (ctx.done) return { hasDispatch: true, dispatched: false, overBudget: false, rePrompted: false };
+    if (ctx.done) {
+      if (isReadOnlyDispatch(this.store.getRun(runId))) {
+        const answer = turnEndMarkerText(turnText).replace(/\s*CEZ:DONE\s*$/, '').trim();
+        const verdict = parseVerdict(answer, ['approve', 'changes', 'reject']) as DispatchReport['verdict'];
+        this.recordReport(runId, {
+          status: 'done', result: stripVerdictMarker(answer).slice(0, 4000),
+          ...(verdict ? { verdict } : {}), evidence: [], side_effects: [], errors: [], suggestions: [],
+        });
+      }
+      return { hasDispatch: true, dispatched: false, overBudget: false, rePrompted: false };
+    }
     const note = (message: string, tone?: 'danger') =>
       this.store.appendEvent(runId, { type: 'note', stepId: ctx.stepId, message, ...(tone ? { tone } : {}) });
     const overBudget = this.enforceDispatchBudget(runId, note);
@@ -3571,6 +3585,9 @@ export class RunManager {
       note(`dispatch refused — ${refused}`, 'danger');
       return { refused };
     }
+    if (input.read_only && (orderedRunner !== 'claude' || opts.workflow)) {
+      return { refused: 'read-only dispatch requires --runner claude and the single task workflow; other runners cannot enforce this mode' };
+    }
     const inFlightCap = Math.min(MAX_CHILDREN_IN_FLIGHT, intent?.inFlight ?? MAX_CHILDREN_IN_FLIGHT);
     const inFlight = inFlightChildren(runs, parentId).length;
     if (inFlight + 1 > inFlightCap) {
@@ -3626,7 +3643,8 @@ export class RunManager {
       // The tree directory lines are composed against the id the run is ABOUT to get: `startRun`
       // mints it, so the envelope is finished below once it exists.
       task: childTaskEnvelope(input, { id: parentId, branch: parent.branch }, ['{{TREE_PATHS}}']),
-      systemPrompt: composeDispatchPrompt(input.kind),
+      systemPrompt: input.read_only ? READ_ONLY_DISPATCH_PROMPT : composeDispatchPrompt(input.kind),
+      ...(input.read_only ? { readOnly: true } : {}),
       ...(deferredBindingActive(parent, runs) ? { deferredBinding: parent.deferredBinding } : {}),
       runner: childRunner,
       ...(childModel ? { model: childModel } : {}),
@@ -4283,7 +4301,10 @@ export class RunManager {
     for (const candidate of eligible) {
       const key = candidateKey(candidate);
       attempted.add(key);
-      const refusal = await this.fallbackProviderRefusal(candidate.provider as RunnerId, candidate.profileId);
+      // Skipped here, not refused at spawn: a spawn error would replace the limit this task can wait out.
+      const refusal = isReadOnlyDispatch(run) && candidate.provider !== 'claude'
+        ? 'read-only dispatch requires Claude'
+        : await this.fallbackProviderRefusal(candidate.provider as RunnerId, candidate.profileId);
       if (this.disposed) return;
       if (!this.stillAwaitingFallback(runId, failedStepId)) return;
       if (!fallbackConsentCurrent(snapshot, effectiveAgentFallbackPolicySync(this.repoRoot))) {
@@ -6436,12 +6457,14 @@ export class RunManager {
             record?.systemPrompt,
             artifactsPromptPart(artifactsDir(this.dataDir, runId)),
             generateFollowups ? HANDOFF_INSTRUCTIONS : HANDOFF_ONLY_INSTRUCTIONS,
+            isReadOnlyDispatch(record) ? READ_ONLY_DISPATCH_PROMPT : undefined,
           ),
           userPrompt: attachments.length
             ? `${contextualOpeningPrompt}\n\n${pastedAttachmentsText(attachments, this.attachmentLibraryHint(attachments, state.grantedAttachmentLibrary))}`
             : contextualOpeningPrompt,
           ...(openingImages.length ? { images: openingImages } : {}),
           cwd: state.cwd,
+          readOnly: isReadOnlyDispatch(this.store.getRun(runId)),
           allowedTools: state.readOnly ? READ_ONLY_TOOLS : toolsStep?.allowedTools ?? DEFAULT_ALLOWED_TOOLS,
           bashAllowlist: state.readOnly ? undefined : toolsStep?.bashAllowlist,
           additionalDirectories: agentDirectories(
@@ -6808,7 +6831,9 @@ export class RunManager {
       }
     } else {
       this.pendingBranchNames.delete(runId);
-      emit({ type: 'note', message: 'not a git repository — running in place, one task at a time' });
+      emit({ type: 'note', message: isReadOnlyDispatch(this.store.getRun(runId))
+        ? 'not a git repository — read-only child may run alongside the active parent'
+        : 'not a git repository — running in place, one task at a time' });
     }
 
     if (state.cwd === this.repoRoot && state.readOnly) {
@@ -8616,10 +8641,12 @@ export class RunManager {
             followupsEnabled() && input.generateFollowups !== false
               ? HANDOFF_INSTRUCTIONS
               : HANDOFF_ONLY_INSTRUCTIONS,
+            isReadOnlyDispatch(this.store.getRun(runId)) ? READ_ONLY_DISPATCH_PROMPT : undefined,
           ),
           userPrompt: [stepProfile.trackerContext, prompt].filter(Boolean).join('\n\n'),
           images,
           cwd: state.cwd,
+          readOnly: isReadOnlyDispatch(this.store.getRun(runId)),
           allowedTools: state.readOnly ? READ_ONLY_TOOLS : step.allowedTools ?? DEFAULT_ALLOWED_TOOLS,
           bashAllowlist: state.readOnly ? undefined : step.bashAllowlist,
           // The handoff file lives outside the worktree — grant access.

@@ -16,7 +16,7 @@ export function FormaForm({ onTool, onStarted }: { onTool: (tool: GenTool) => vo
     onError: (e: Error) => toast(e.message, {tone:'danger'}) })
   const submit = (e: FormEvent) => { e.preventDefault(); if (!start.isPending) start.mutate() }
   return <form onSubmit={submit} className="flex max-w-2xl flex-col gap-3">
-    <label>Tool<select aria-label="Tool" value="forma" onChange={e=>onTool(e.target.value as GenTool)} className="block w-full rounded border bg-background p-2">
+    <label>Tool<select aria-label="Tool" value="forma" onChange={e=>onTool(e.target.value as GenTool)} className="block w-full rounded border bg-background p-2 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50">
       {Object.entries(GEN_TOOL_LABEL).map(([id,label])=><option key={id} value={id}>{label}</option>)}
     </select></label>
     <p>Twórz modele rekwizytów i części budynków. Wynik: model GLB, podgląd PNG i zapisany projekt Forma. Model można dalej obrabiać w narzędziu 3D; ten tryb nie tworzy klatek pixel art.</p>

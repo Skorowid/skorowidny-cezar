@@ -289,8 +289,8 @@ function AnchorMarkers({ anchors, active }: { anchors: Record<string, [number, n
   return (
     <div ref={ref} aria-hidden="true" className="pointer-events-none absolute inset-0">
       {scale && Object.entries(anchors).map(([name, [x, y]]) => (
-        <span key={name} className={cn('absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-white', name === active ? 'size-3 bg-primary' : 'size-2 bg-[#ff2e88]')} style={{ left: (x + 0.5) * scale.sx, top: (y + 0.5) * scale.sy }}>
-          <span className="absolute left-3 top-[-4px] whitespace-nowrap text-[10px] text-white [text-shadow:0_0_2px_black]">{name}</span>
+        <span key={name} className={cn('absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-white', name === active ? 'size-3 bg-primary' : 'size-2 bg-danger')} style={{ left: (x + 0.5) * scale.sx, top: (y + 0.5) * scale.sy }}>
+          <span className="absolute left-3 top-[-4px] whitespace-nowrap rounded-sm bg-background/80 px-0.5 text-micro text-foreground">{name}</span>
         </span>
       ))}
     </div>

@@ -54,6 +54,12 @@ describe('cez task', () => {
     expect(JSON.parse(String(h.calls[0]?.init?.body)).account).toBe('work');
   });
 
+  it('transports the explicit read-only mode', async () => {
+    const h = harness({ status: 201, body: { id: 'reader' } });
+    expect(await runTaskCommand(['create', 'Read files', '--read-only', '--runner', 'claude'], env, h.io)).toBe(0);
+    expect(JSON.parse(String(h.calls[0]?.init?.body))).toMatchObject({ read_only: true, runner: 'claude' });
+  });
+
   it('create surfaces a refusal with the server’s reason and a non-zero exit', async () => {
     const h = harness({ status: 409, body: { error: 'no budget left' } });
     expect(await runTaskCommand(['create', 'x'], env, h.io)).toBe(1);

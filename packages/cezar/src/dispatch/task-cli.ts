@@ -27,7 +27,7 @@ export interface TaskCliIo {
 const USAGE = `cez task — dispatch cezar tasks from inside a task (on by default; CEZ_DISPATCH=0 on the cockpit turns it off)
 
   cez task create "<objective>" [--title "…"] [--kind implement|review] [--review-of <branch|run>]
-                  [--scope "…"] [--budget <usd>] [--success "…"] [--evidence "…"] [--tools A,B]
+                  [--scope "…"] [--read-only] [--budget <usd>] [--success "…"] [--evidence "…"] [--tools A,B]
                   [--runner ${RUNNER_IDS.join('|')}] [--model <model>] [--account <profile>] [--retry-limit <0-3>]
   cez task report --status done|partial|failed|blocked --result "…" [--evidence "…"]…
                   [--verdict approve|changes|reject] [--suggestions "…"]… [--confidence <0-1>]
@@ -95,6 +95,7 @@ export async function runTaskCommand(
             kind: { type: 'string' },
             'review-of': { type: 'string', multiple: true },
             scope: { type: 'string' },
+            'read-only': { type: 'boolean' },
             budget: { type: 'string' },
             success: { type: 'string' },
             evidence: { type: 'string' },
@@ -114,6 +115,7 @@ export async function runTaskCommand(
           ...(values.kind ? { kind: values.kind } : {}),
           ...(values['review-of']?.length ? { review_of: values['review-of'] } : {}),
           ...(values.scope ? { scope: values.scope } : {}),
+          ...(values['read-only'] ? { read_only: true } : {}),
           ...(values.budget !== undefined ? { max_cost: number(values.budget, 'budget') } : {}),
           ...(values.success ? { success_criteria: values.success } : {}),
           ...(values.evidence ? { required_evidence: values.evidence } : {}),

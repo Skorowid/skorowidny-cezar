@@ -193,7 +193,7 @@ export function ModelPreview({ mesh, camera, heading, onHeading, headings }: { m
         {poses.length > 1 && (
           <label className="flex items-center gap-1">
             Pose
-            <select aria-label="Pose" className="rounded-sm border border-border bg-background px-1 py-0.5" value={pose ?? ''} onChange={(e) => { setPose(e.target.value || null); setFrame(0) }}>
+            <select aria-label="Pose" className="rounded-sm border border-border bg-background px-1 py-0.5 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50" value={pose ?? ''} onChange={(e) => { setPose(e.target.value || null); setFrame(0) }}>
               <option value="">model rest</option>
               {poses.map((p) => <option key={p} value={p}>{p}</option>)}
             </select>

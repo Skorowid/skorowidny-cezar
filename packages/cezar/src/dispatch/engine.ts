@@ -40,6 +40,11 @@ export function isTerminalStatus(status: string): boolean {
   return TERMINAL_STATUSES.includes(status);
 }
 
+/** Only this enforced child mode may share a non-Git root with an active writer. */
+export function isReadOnlyDispatch(run: Pick<RunRecord, 'readOnly' | 'dispatch'> | undefined): boolean {
+  return run?.readOnly === true && !!run.dispatch?.parentRunId;
+}
+
 /** Every run whose `dispatch.parentRunId` names this parent, in store order. */
 export function childrenOf(runs: readonly RunRecord[], parentId: string): RunRecord[] {
   return runs.filter((run) => run.dispatch?.parentRunId === parentId);
@@ -117,6 +122,7 @@ export function childTaskEnvelope(
     lines.push('- Kind: review — you review the work named below and give a verdict; you do not implement it');
   }
   if (child.review_of?.length) lines.push(`- Review of: ${child.review_of.join(', ')}`);
+  if (child.read_only) lines.push('- Execution: read-only; return findings in your final answer, without shell commands or file writes');
   if (child.scope) lines.push(`- Scope: ${child.scope}`);
   if (child.allowed_tools?.length) lines.push(`- Allowed tools: ${child.allowed_tools.join(', ')}`);
   if (child.max_cost !== undefined) lines.push(`- Max cost: ${usd(child.max_cost)}`);

@@ -23,3 +23,20 @@ Agent terminal → cez task
 3. Return cez task report --status done --result "result".
 
 > **Good to know**: The commands require a running cockpit and `CEZ_API_URL`. Creation also requires `CEZ_TASK_ID`. Headless `cezar run` does not expose Dispatch.
+
+## File-reading investigations
+
+Use `--read-only --runner claude` for a child that only reads and searches files.
+The child can start while its parent is active, including in a project without Git,
+subject to the workspace and project capacity, account, budget and memory limits.
+
+```bash title="Agent terminal"
+node "$CEZ_BIN" task create "Read the finished report and return findings with evidence" --kind review --read-only --runner claude
+```
+
+This mode exposes Read, Grep and Glob. Shell commands, file writes, skills, hooks and
+MCP customizations are disabled. The child returns its findings in the final answer;
+Cezar saves and delivers the report. Ask the parent to save a separate output file.
+Only Claude supports this mode; an unsupported runner is refused.
+
+> **Good to know**: The child runs in the project root, not in the parent's worktree, so give absolute input paths. Inputs are live files, so finish the material before dispatching and keep it stable during the review. `--kind review` and `--scope` alone do not enable read-only execution. Reviews needing tests or file writes keep the usual worktree and shared-directory rules.

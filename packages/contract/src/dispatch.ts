@@ -144,6 +144,8 @@ export const dispatchInputSchema = z
     kind: dispatchKindSchema.optional(),
     review_of: z.array(z.string().max(120)).max(8).optional(),
     scope: z.string().max(1000).optional(),
+    /** File-reading child: no shell or writes; currently supported by Claude only. */
+    read_only: z.boolean().optional(),
     allowed_tools: z.array(z.string().max(80)).max(16).optional(),
     max_cost: z.number().positive().optional(),
     success_criteria: z.string().max(1000).optional(),
